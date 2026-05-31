@@ -106,19 +106,4 @@ python strata/demos/reaction_diffusion/handwritten_benchmark.py --case baseline_
 
 ```
 
-## Repository Layout
-
-```text
-.
-|-- strata/
-|   |-- __init__.py                 # Public API re-exports
-|   |-- sim.py                      # Simulation builder and compile entry point
-|   |-- requirements.txt            # Runtime/test dependencies
-|   |-- frontend/                   # User-facing DSL decorators, types, queries, intrinsics
-|   |-- ecs/                        # World, archetypes, components, entity index, paging config
-|   |-- core/                       # Column and compaction primitives
-|   |-- ir/                         # SystemIR, Strata IL, CUDA IL, planners, serializers
-|   |-- backends/                   # GPU backend abstraction and CuPy/cuda-python execution
-|   |-- demos/                      # Simulation demos, benchmarks, comparisons, evaluation scripts
-```
 
