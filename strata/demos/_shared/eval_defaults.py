@@ -6,8 +6,8 @@ from __future__ import annotations
 EVAL_SEED = 13
 DEFAULT_SEED = EVAL_SEED
 
-# GPU structural command queue allocator for ECS demos (atomic | warp ).
-GPU_STRUCTURAL_ALLOCATION = "warp"
+# GPU structural command queue allocator for ECS demos (atomic | warp | block).
+GPU_STRUCTURAL_ALLOCATION = "block"
 
 # Reaction–diffusion centered initial patch size (geometry, not RNG).
 EVAL_SEED_SIZE = 16

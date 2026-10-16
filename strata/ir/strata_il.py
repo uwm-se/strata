@@ -25,6 +25,7 @@ class OpKind(str, Enum):
     FOR_RANGE = "for.range"
     BREAK = "break"
     CONTINUE = "continue"
+    BARRIER = "barrier"
 
 
 class TermKind(str, Enum):

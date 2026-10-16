@@ -870,6 +870,18 @@ class DeviceKernelLowerer(ast.NodeVisitor):
         raise NotImplementedError(ast.dump(node))
 
 
+def _hoist_block_barrier(body_lines: list[str]) -> tuple[list[str], list[str]]:
+    """Move the prefix through the first block barrier above the per-row guard.
+
+    ``__syncthreads`` must run on every thread in the block. The row guard
+    skips threads past the live count, so a barrier left inside it deadlocks.
+    """
+    for index, line in enumerate(body_lines):
+        if line.strip() == "__syncthreads();":
+            return body_lines[: index + 1], body_lines[index + 1 :]
+    return [], body_lines
+
+
 def build_dense_map_cuda_source(system_ir, arch, world, *, cuda_kernel=None, structural_mode="atomic", entry_name=None):
     """Return (cuda_source, uses_structural_queue) for a dense entity-row map kernel.
 
@@ -886,9 +898,11 @@ def build_dense_map_cuda_source(system_ir, arch, world, *, cuda_kernel=None, str
 
     if cuda_kernel is None or structural_mode != "atomic":
         fn = lower_system_to_strata_il(system_ir, world, arch)
-        body_lines, helper_blocks, uses_structural_queue = build_dense_map_cuda_source_from_strata_il(
+        body_lines, helper_blocks, uses_structural_queue, lowered = build_dense_map_cuda_source_from_strata_il(
             system_ir, arch, world, fn, structural_mode=structural_mode
         )
+        if cuda_kernel is None:
+            cuda_kernel = lowered
     else:
         if not isinstance(cuda_kernel, CudaKernelIL):
             raise TypeError("cuda_kernel must be a CudaKernelIL instance")
@@ -935,7 +949,30 @@ def build_dense_map_cuda_source(system_ir, arch, world, *, cuda_kernel=None, str
         arg_decls.extend(["int* emit_count", "int* emit_offset"])
     if structural_mode == "prefix_emit":
         arg_decls.append("const int structural_prefix_base")
+    direct_spawn_ids = tuple(getattr(cuda_kernel, "direct_spawn_arch_ids", ()) or ()) if cuda_kernel is not None else ()
+    if direct_spawn_ids:
+        arg_decls.extend(
+            [
+                "int* direct_free_entity_ids",
+                "int* direct_free_entity_count",
+                "unsigned char* direct_entity_alive",
+                "int* direct_entity_archetype",
+                "int* direct_entity_row",
+            ]
+        )
+        for arch_id in direct_spawn_ids:
+            dst = world.archetype_ids[int(arch_id)]
+            prefix = f"direct_arch_{int(arch_id)}"
+            arg_decls.append(f"const int {prefix}_capacity")
+            arg_decls.append(f"int* {prefix}_live_count")
+            arg_decls.append(f"int* {prefix}_entity_ids")
+            for comp_type in dst.component_types:
+                schema = world.component_schemas[comp_type]
+                for fname, ftype in schema.fields:
+                    key = f"{comp_type.__name__}.{fname}".replace(".", "_")
+                    arg_decls.append(f"{ftype.c_type}* {prefix}_{key}")
 
+    barrier_prefix, guarded_lines = _hoist_block_barrier(body_lines)
     if world.gpu_structural_mode and arch.fixed_capacity:
         prefix_prelude = []
         if structural_mode == "prefix_count":
@@ -948,11 +985,12 @@ def build_dense_map_cuda_source(system_ir, arch, world, *, cuda_kernel=None, str
             prefix_prelude.append("            int strata_structural_row_emit = 0;")
         kernel_body = [
             "    int i = blockDim.x * blockIdx.x + threadIdx.x;",
+            *[f"    {line}" for line in barrier_prefix],
             "    if (i < n) {",
             "        int row = row_base + i;",
             "        if (row < live_count[0]) {",
             *prefix_prelude,
-            *[f"            {line}" for line in body_lines],
+            *[f"            {line}" for line in guarded_lines],
             "        }",
             "    }",
         ]
@@ -968,10 +1006,11 @@ def build_dense_map_cuda_source(system_ir, arch, world, *, cuda_kernel=None, str
             prefix_prelude.append("        int strata_structural_row_emit = 0;")
         kernel_body = [
             "    int i = blockDim.x * blockIdx.x + threadIdx.x;",
+            *[f"    {line}" for line in barrier_prefix],
             "    if (i < n) {",
             "        int row = i;",
             *prefix_prelude,
-            *[f"        {line}" for line in body_lines],
+            *[f"        {line}" for line in guarded_lines],
             "    }",
         ]
 
@@ -1026,6 +1065,32 @@ def emit_dense_map_op(system_ir, arch, world, *, cuda_kernel=None):
     kernel = get_kernel(code, system_ir.name, warm=True, dialect=dialect) if count_code is None else None
     count_kernel = get_kernel(count_code, count_entry, warm=True, dialect=dialect) if count_code is not None else None
     emit_kernel = get_kernel(emit_code, emit_entry, warm=True, dialect=dialect) if emit_code is not None else None
+    fixed_launch = {"gen": -1, "call": None}
+    direct_spawn_ids = tuple(getattr(cuda_kernel, "direct_spawn_arch_ids", ()) or ()) if cuda_kernel is not None else ()
+
+    def _append_direct_spawn_args(args, world_):
+        if not direct_spawn_ids:
+            return
+        state = world_.gpu_structural_state
+        args.extend(
+            [
+                state["free_entity_ids"],
+                state["free_entity_count"],
+                state["entity_alive"],
+                state["entity_archetype"],
+                state["entity_row"],
+            ]
+        )
+        for arch_id in direct_spawn_ids:
+            dst = world_.archetype_ids[int(arch_id)]
+            args.append(int(dst.capacity or 0))
+            args.append(dst.live_count_gpu)
+            args.append(dst.entity_ids_gpu)
+            columns = dst.columns_gpu
+            for comp_type in dst.component_types:
+                schema = world_.component_schemas[comp_type]
+                for fname, _ftype in schema.fields:
+                    args.append(columns[f"{comp_type.__name__}.{fname}"])
 
     def _ensure_prefix_capacity(world_, n_chunk: int):
         state = world_.gpu_structural_state
@@ -1132,10 +1197,47 @@ def emit_dense_map_op(system_ir, arch, world, *, cuda_kernel=None):
             args.extend([state["emit_count"], state["emit_offset"]])
         if structural_mode == "prefix_emit":
             args.append(int(prefix_base))
+        _append_direct_spawn_args(args, world_)
 
         block = 256
         grid = (int(n_chunk) + block - 1) // block
         launch_kernel((grid,), (block,), tuple(args))
+
+    def _bind_fixed_launch(world_):
+        n_chunk = int(arch.capacity or 0)
+        args = [0, n_chunk, arch.live_count_gpu, arch.entity_ids_gpu]
+        columns = arch.columns_gpu
+        for _pname, comp in comp_params:
+            for fname, _ftype in world_.component_schemas[comp].fields:
+                args.append(columns[f"{comp.__name__}.{fname}"])
+        for _pname, spec in buf_params:
+            gpu = world_.buffers_gpu[spec.world_name]
+            args.append(int(gpu.shape[0]))
+            if spec.ndim >= 2:
+                args.append(int(gpu.shape[1]))
+            args.append(gpu.ravel() if spec.ndim > 1 else gpu)
+        for _pname, rcls in res_params:
+            resource = world_.resources[rcls]
+            for rf in fields(rcls):
+                args.append(getattr(resource, rf.name))
+        if uses_structural_queue:
+            state = world_.gpu_structural_state
+            args.extend(
+                [
+                    state["cmd_count"],
+                    state["cmd_kind"],
+                    state["cmd_entity"],
+                    state["cmd_dst_arch"],
+                    state["cmd_payload_f32"].ravel(),
+                    state["cmd_payload_i32"].ravel(),
+                    state["cmd_overflow"],
+                    state["structural_pending"],
+                ]
+            )
+        _append_direct_spawn_args(args, world_)
+        block = 256
+        grid = (n_chunk + block - 1) // block
+        return (grid,), (block,), tuple(args)
 
     def _launch_prefix_chunk(world_, *, row_base: int, n_chunk: int, column_source):
         if count_kernel is None or emit_kernel is None:
@@ -1171,6 +1273,9 @@ def emit_dense_map_op(system_ir, arch, world, *, cuda_kernel=None):
             live = live_row_count(arch) if arch.live_count_gpu is not None else int(arch.size)
             if live <= 0:
                 return
+            # A byte budget with no frame pool streams one chunk, then drops it.
+            # A frame pool keeps the LRU working set for the next system.
+            stream_one_chunk = paging.device_budget_bytes is not None and paging.resident_frames is None
             for chunk_idx in paging.live_chunk_indices(arch):
                 paging.ensure_row_chunk_resident(arch, chunk_idx, step=world_.sim_step, stream=paging.copy_stream)
                 row_base, n_chunk = paging.chunk_launch_bounds(arch, chunk_idx)
@@ -1184,22 +1289,39 @@ def emit_dense_map_op(system_ir, arch, world, *, cuda_kernel=None):
                     n_chunk=n_chunk,
                     column_source=paging.chunk_gpu_columns(arch, chunk_idx),
                 )
-                paging.evict_row_chunks_except(arch, chunk_idx, stream=paging.copy_stream)
-            if paging is not None:
+                if stream_one_chunk:
+                    paging.evict_row_chunks_except(arch, chunk_idx, stream=paging.copy_stream)
+            if stream_one_chunk:
                 paging.release_row_chunks(arch, stream=paging.copy_stream)
-                paging.copy_stream.synchronize()
+            gpu_ops.device_synchronize()
             return
 
         if paging is not None:
             paging.ensure_archetype_resident(arch, step=world_.sim_step, stream=paging.copy_stream)
             paging.copy_stream.synchronize()
 
+        if (
+            count_kernel is None
+            and paging is None
+            and world_.gpu_structural_mode
+            and arch.fixed_capacity
+            and arch.entity_ids_gpu is not None
+            and arch.live_count_gpu is not None
+            and int(arch.capacity or 0) > 0
+        ):
+            gen = int(getattr(world_, "device_bind_generation", 0))
+            if fixed_launch["gen"] != gen:
+                fixed_launch["call"] = _bind_fixed_launch(world_)
+                fixed_launch["gen"] = gen
+            grid, block, args = fixed_launch["call"]
+            kernel(grid, block, args)
+            return
+
         if world_.gpu_structural_mode and arch.fixed_capacity:
-            live = live_row_count(arch) if arch.live_count_gpu is not None else int(arch.size)
-            if live <= 0:
-                return
             row_base = 0
-            n_chunk = int(live)
+            n_chunk = int(arch.capacity or 0)
+            if n_chunk <= 0:
+                return
             column_source = arch.columns_gpu
             if arch.entity_ids_gpu is not None:
                 column_source = {**arch.columns_gpu, "__entity_ids__": arch.entity_ids_gpu}
@@ -1230,7 +1352,7 @@ def build_device_domain_cuda_source(system_ir, world, *, cuda_kernel=None) -> st
     binding = device_plan_binding(system_ir)
     if cuda_kernel is None:
         fn = lower_system_to_strata_il(system_ir, world, binding)
-        body_lines, helper_blocks, _uses_structural = build_dense_map_cuda_source_from_strata_il(
+        body_lines, helper_blocks, _uses_structural, _lowered = build_dense_map_cuda_source_from_strata_il(
             system_ir, binding, world, fn
         )
     else:
@@ -1281,6 +1403,23 @@ def emit_device_op(system_ir, world, *, cuda_kernel=None):
 
     kernel = get_kernel(code, system_ir.name, warm=True, dialect=resolve(world).value)
     buffer_param_map = dict(buf_params)
+    fixed_launch = {"gen": -1, "call": None}
+
+    def _bind_device_launch(world_, n):
+        args = [n]
+        for _pname, spec in buf_params:
+            gpu = world_.buffers_gpu[spec.world_name]
+            args.append(int(gpu.shape[0]))
+            if spec.ndim >= 2:
+                args.append(int(gpu.shape[1]))
+            args.append(gpu.ravel() if spec.ndim > 1 else gpu)
+        for _pname, rcls in res_params:
+            resource = world_.resources[rcls]
+            for rf in fields(rcls):
+                args.append(getattr(resource, rf.name))
+        block = 1 if system_ir.device_domain == SCALAR else 256
+        grid = 1 if system_ir.device_domain == SCALAR else max(1, (n + block - 1) // block)
+        return (grid,), (block,), tuple(args)
 
     def op(world_):
         if system_ir.device_domain == SCALAR:
@@ -1292,21 +1431,17 @@ def emit_device_op(system_ir, world, *, cuda_kernel=None):
         else:
             raise NotImplementedError(f"Unsupported device domain: {system_ir.device_domain}")
 
-        args = [n]
-        for _pname, spec in buf_params:
-            gpu = world_.buffers_gpu[spec.world_name]
-            args.append(int(gpu.shape[0]))
-            if spec.ndim >= 2:
-                args.append(int(gpu.shape[1]))
-            args.append(gpu.ravel() if spec.ndim > 1 else gpu)
+        if not res_params:
+            gen = int(getattr(world_, "device_bind_generation", 0))
+            cached = fixed_launch["call"]
+            if fixed_launch["gen"] != gen or cached is None or cached[0] != n:
+                fixed_launch["call"] = (n, _bind_device_launch(world_, n))
+                fixed_launch["gen"] = gen
+            _n, (grid, block, args) = fixed_launch["call"]
+            kernel(grid, block, args)
+            return
 
-        for _pname, rcls in res_params:
-            resource = world_.resources[rcls]
-            for rf in fields(rcls):
-                args.append(getattr(resource, rf.name))
-
-        block = 1 if system_ir.device_domain == SCALAR else 256
-        grid = 1 if system_ir.device_domain == SCALAR else max(1, (n + block - 1) // block)
-        kernel((grid,), (block,), tuple(args))
+        grid, block, args = _bind_device_launch(world_, n)
+        kernel(grid, block, args)
 
     return op

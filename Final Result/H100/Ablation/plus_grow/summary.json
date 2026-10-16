@@ -1,0 +1,279 @@
+{
+  "case": "tower_defense/plus_grow",
+  "runs": [
+    {
+      "compaction_every_n_steps": 0,
+      "compaction_if_holes": false,
+      "compile_wall_s": 0.3968322810251266,
+      "csv_path": "results/ablation_from_baseline/tower_defense/plus_grow/run_1/plus_grow.csv",
+      "demo": "tower_defense",
+      "description": "Baseline plus table growth from cap/4 (min 2048); tower-defense enemy table otherwise unchanged.",
+      "escaped": 1,
+      "force_host_roundtrip": false,
+      "full_download_s": 0.002785098971799016,
+      "host_materialization_s": 0.0,
+      "killed": 4,
+      "memory_after_compile": {
+        "gpu_pool_reserved_bytes": 9436160,
+        "gpu_pool_used_bytes": 9436160
+      },
+      "memory_after_download": {
+        "gpu_pool_reserved_bytes": 9436160,
+        "gpu_pool_used_bytes": 9436160
+      },
+      "memory_after_run": {
+        "gpu_pool_reserved_bytes": 9436160,
+        "gpu_pool_used_bytes": 9436160
+      },
+      "paging_enabled": false,
+      "ran": true,
+      "remaining": 87595,
+      "residency_mode": "gpu_resident",
+      "simulation_fps": 34.17313497855466,
+      "simulation_wall_s": 2.3410202210070565,
+      "skip_reason": "",
+      "skipped": false,
+      "snapshot_count": 0,
+      "spawned": 87600,
+      "step_fps": 3417.313497855466,
+      "steps": 8000,
+      "storage_grow_enabled": true,
+      "total_wall_s": 2.740637601003982,
+      "variant": "plus_grow",
+      "workload": {
+        "attack_mode": "path_index",
+        "compaction_every_n_steps": 0,
+        "compaction_if_holes": false,
+        "enemy_capacity": 100000,
+        "enemy_initial_capacity": 25000,
+        "paging_automatic": true,
+        "paging_chunk_rows": 262144,
+        "paging_enabled": false,
+        "storage_grow_enabled": true,
+        "total_enemies": 150000,
+        "tower_bullet_storage": "buffer"
+      }
+    },
+    {
+      "compaction_every_n_steps": 0,
+      "compaction_if_holes": false,
+      "compile_wall_s": 0.34861639293376356,
+      "csv_path": "results/ablation_from_baseline/tower_defense/plus_grow/run_2/plus_grow.csv",
+      "demo": "tower_defense",
+      "description": "Baseline plus table growth from cap/4 (min 2048); tower-defense enemy table otherwise unchanged.",
+      "escaped": 1,
+      "force_host_roundtrip": false,
+      "full_download_s": 0.002702289028093219,
+      "host_materialization_s": 0.0,
+      "killed": 4,
+      "memory_after_compile": {
+        "gpu_pool_reserved_bytes": 18872320,
+        "gpu_pool_used_bytes": 18872320
+      },
+      "memory_after_download": {
+        "gpu_pool_reserved_bytes": 18872320,
+        "gpu_pool_used_bytes": 18872320
+      },
+      "memory_after_run": {
+        "gpu_pool_reserved_bytes": 18872320,
+        "gpu_pool_used_bytes": 18872320
+      },
+      "paging_enabled": false,
+      "ran": true,
+      "remaining": 87595,
+      "residency_mode": "gpu_resident",
+      "simulation_fps": 34.00169409268335,
+      "simulation_wall_s": 2.352823944063857,
+      "skip_reason": "",
+      "skipped": false,
+      "snapshot_count": 0,
+      "spawned": 87600,
+      "step_fps": 3400.169409268335,
+      "steps": 8000,
+      "storage_grow_enabled": true,
+      "total_wall_s": 2.704142626025714,
+      "variant": "plus_grow",
+      "workload": {
+        "attack_mode": "path_index",
+        "compaction_every_n_steps": 0,
+        "compaction_if_holes": false,
+        "enemy_capacity": 100000,
+        "enemy_initial_capacity": 25000,
+        "paging_automatic": true,
+        "paging_chunk_rows": 262144,
+        "paging_enabled": false,
+        "storage_grow_enabled": true,
+        "total_enemies": 150000,
+        "tower_bullet_storage": "buffer"
+      }
+    },
+    {
+      "compaction_every_n_steps": 0,
+      "compaction_if_holes": false,
+      "compile_wall_s": 0.3506726820487529,
+      "csv_path": "results/ablation_from_baseline/tower_defense/plus_grow/run_3/plus_grow.csv",
+      "demo": "tower_defense",
+      "description": "Baseline plus table growth from cap/4 (min 2048); tower-defense enemy table otherwise unchanged.",
+      "escaped": 1,
+      "force_host_roundtrip": false,
+      "full_download_s": 0.0008393200114369392,
+      "host_materialization_s": 0.0,
+      "killed": 4,
+      "memory_after_compile": {
+        "gpu_pool_reserved_bytes": 18872320,
+        "gpu_pool_used_bytes": 9436160
+      },
+      "memory_after_download": {
+        "gpu_pool_reserved_bytes": 18872320,
+        "gpu_pool_used_bytes": 9436160
+      },
+      "memory_after_run": {
+        "gpu_pool_reserved_bytes": 18872320,
+        "gpu_pool_used_bytes": 9436160
+      },
+      "paging_enabled": false,
+      "ran": true,
+      "remaining": 87595,
+      "residency_mode": "gpu_resident",
+      "simulation_fps": 34.060970031823594,
+      "simulation_wall_s": 2.348729349905625,
+      "skip_reason": "",
+      "skipped": false,
+      "snapshot_count": 0,
+      "spawned": 87600,
+      "step_fps": 3406.097003182359,
+      "steps": 8000,
+      "storage_grow_enabled": true,
+      "total_wall_s": 2.700241351965815,
+      "variant": "plus_grow",
+      "workload": {
+        "attack_mode": "path_index",
+        "compaction_every_n_steps": 0,
+        "compaction_if_holes": false,
+        "enemy_capacity": 100000,
+        "enemy_initial_capacity": 25000,
+        "paging_automatic": true,
+        "paging_chunk_rows": 262144,
+        "paging_enabled": false,
+        "storage_grow_enabled": true,
+        "total_enemies": 150000,
+        "tower_bullet_storage": "buffer"
+      }
+    },
+    {
+      "compaction_every_n_steps": 0,
+      "compaction_if_holes": false,
+      "compile_wall_s": 0.3500582290580496,
+      "csv_path": "results/ablation_from_baseline/tower_defense/plus_grow/run_4/plus_grow.csv",
+      "demo": "tower_defense",
+      "description": "Baseline plus table growth from cap/4 (min 2048); tower-defense enemy table otherwise unchanged.",
+      "escaped": 1,
+      "force_host_roundtrip": false,
+      "full_download_s": 0.0024910479551181197,
+      "host_materialization_s": 0.0,
+      "killed": 4,
+      "memory_after_compile": {
+        "gpu_pool_reserved_bytes": 18872320,
+        "gpu_pool_used_bytes": 18872320
+      },
+      "memory_after_download": {
+        "gpu_pool_reserved_bytes": 18872320,
+        "gpu_pool_used_bytes": 18872320
+      },
+      "memory_after_run": {
+        "gpu_pool_reserved_bytes": 18872320,
+        "gpu_pool_used_bytes": 18872320
+      },
+      "paging_enabled": false,
+      "ran": true,
+      "remaining": 87595,
+      "residency_mode": "gpu_resident",
+      "simulation_fps": 34.22483078114885,
+      "simulation_wall_s": 2.3374841649783775,
+      "skip_reason": "",
+      "skipped": false,
+      "snapshot_count": 0,
+      "spawned": 87600,
+      "step_fps": 3422.4830781148853,
+      "steps": 8000,
+      "storage_grow_enabled": true,
+      "total_wall_s": 2.6900334419915453,
+      "variant": "plus_grow",
+      "workload": {
+        "attack_mode": "path_index",
+        "compaction_every_n_steps": 0,
+        "compaction_if_holes": false,
+        "enemy_capacity": 100000,
+        "enemy_initial_capacity": 25000,
+        "paging_automatic": true,
+        "paging_chunk_rows": 262144,
+        "paging_enabled": false,
+        "storage_grow_enabled": true,
+        "total_enemies": 150000,
+        "tower_bullet_storage": "buffer"
+      }
+    },
+    {
+      "compaction_every_n_steps": 0,
+      "compaction_if_holes": false,
+      "compile_wall_s": 0.36900733900256455,
+      "csv_path": "results/ablation_from_baseline/tower_defense/plus_grow/run_5/plus_grow.csv",
+      "demo": "tower_defense",
+      "description": "Baseline plus table growth from cap/4 (min 2048); tower-defense enemy table otherwise unchanged.",
+      "escaped": 1,
+      "force_host_roundtrip": false,
+      "full_download_s": 0.002866958035156131,
+      "host_materialization_s": 0.0,
+      "killed": 4,
+      "memory_after_compile": {
+        "gpu_pool_reserved_bytes": 28308480,
+        "gpu_pool_used_bytes": 28308480
+      },
+      "memory_after_download": {
+        "gpu_pool_reserved_bytes": 28308480,
+        "gpu_pool_used_bytes": 28308480
+      },
+      "memory_after_run": {
+        "gpu_pool_reserved_bytes": 28308480,
+        "gpu_pool_used_bytes": 28308480
+      },
+      "paging_enabled": false,
+      "ran": true,
+      "remaining": 87595,
+      "residency_mode": "gpu_resident",
+      "simulation_fps": 34.04563064073757,
+      "simulation_wall_s": 2.349787579034455,
+      "skip_reason": "",
+      "skipped": false,
+      "snapshot_count": 0,
+      "spawned": 87600,
+      "step_fps": 3404.5630640737572,
+      "steps": 8000,
+      "storage_grow_enabled": true,
+      "total_wall_s": 2.721661876072176,
+      "variant": "plus_grow",
+      "workload": {
+        "attack_mode": "path_index",
+        "compaction_every_n_steps": 0,
+        "compaction_if_holes": false,
+        "enemy_capacity": 100000,
+        "enemy_initial_capacity": 25000,
+        "paging_automatic": true,
+        "paging_chunk_rows": 262144,
+        "paging_enabled": false,
+        "storage_grow_enabled": true,
+        "total_enemies": 150000,
+        "tower_bullet_storage": "buffer"
+      }
+    }
+  ],
+  "summary": {
+    "compile_wall_s_mean": 0.36303738481365144,
+    "host_materialization_s_mean": 0.0,
+    "repeat_count": 5,
+    "simulation_fps_mean": 34.101252104989605,
+    "simulation_wall_s_mean": 2.345969051797874,
+    "step_fps_mean": 3410.1252104989603,
+    "steps_mean": 8000.0
+  }
+}

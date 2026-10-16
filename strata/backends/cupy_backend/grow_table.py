@@ -70,11 +70,19 @@ def required_entity_capacity(world, policy: StoragePolicyIR | None = None) -> in
 
 
 
-def compute_grow_capacity(world, arch, min_rows: int, table: TableRef) -> int:
+def compute_grow_capacity(world, arch, min_rows: int, table: TableRef, *, live=None, pending=None) -> int:
 
     old_cap = int(arch.capacity)
 
-    needed = max(int(min_rows), live_count(arch) + pending_structural_count(world), live_count(arch) + 1)
+    if live is None:
+
+        live = live_count(arch)
+
+    if pending is None:
+
+        pending = pending_structural_count(world)
+
+    needed = max(int(min_rows), int(live) + int(pending), int(live) + 1)
 
     if needed <= old_cap:
 
@@ -110,13 +118,29 @@ def compute_grow_capacity(world, arch, min_rows: int, table: TableRef) -> int:
 
 def _resize_cpu_column(old: np.ndarray, new_cap: int, *, fill) -> np.ndarray:
 
-    out = np.empty((new_cap,), dtype=old.dtype)
+    old_len = int(old.shape[0])
 
-    out[: old.shape[0]] = old
+    new_cap = max(int(new_cap), old_len)
 
-    if new_cap > old.shape[0]:
+    if old.ndim == 1:
 
-        out[old.shape[0] :] = fill
+        out = np.empty((new_cap,), dtype=old.dtype)
+
+        out[:old_len] = old
+
+        if new_cap > old_len:
+
+            out[old_len:] = fill
+
+        return out
+
+    out = np.empty((new_cap, *old.shape[1:]), dtype=old.dtype)
+
+    out[:old_len] = old
+
+    if new_cap > old_len:
+
+        out[old_len:] = fill
 
     return out
 
@@ -174,6 +198,7 @@ def _grow_gpu_table(world, arch, new_cap: int) -> None:
 
         arch.columns_cpu[key] = arch.columns_gpu[key].get()
 
+    world.device_bind_generation = int(getattr(world, "device_bind_generation", 0)) + 1
     _invalidate_paging_archetype(world, arch)
 
 
@@ -277,7 +302,7 @@ def grow_entity_pool(world, policy: StoragePolicyIR) -> dict:
 
 
 
-def grow_archetype_table(world, arch, min_rows: int, table: TableRef) -> dict:
+def grow_archetype_table(world, arch, min_rows: int, table: TableRef, *, live=None, pending=None) -> dict:
 
     if not arch.fixed_capacity or arch.capacity is None:
 
@@ -287,7 +312,7 @@ def grow_archetype_table(world, arch, min_rows: int, table: TableRef) -> dict:
 
     old_cap = int(arch.capacity)
 
-    new_cap = compute_grow_capacity(world, arch, min_rows, table)
+    new_cap = compute_grow_capacity(world, arch, min_rows, table, live=live, pending=pending)
 
     if new_cap <= old_cap:
 
@@ -308,6 +333,8 @@ def grow_archetype_table(world, arch, min_rows: int, table: TableRef) -> dict:
         }
 
 
+
+    _invalidate_paging_archetype(world, arch)
 
     _grow_cpu_table(arch, new_cap)
 

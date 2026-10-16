@@ -34,6 +34,8 @@ def cuda_stmt_to_line(stmt: CudaStmt) -> str | None:
     if op == CudaOpKind.CONTINUE:
         return f"{pad}continue;"
     if op == CudaOpKind.ATOMIC_ADD:
+        if stmt.text:
+            return f"{pad}{stmt.text};"
         return f"{pad}atomicAdd(&{stmt.dest}, {stmt.src});"
     if op in {CudaOpKind.STRUCT_OPEN, CudaOpKind.STRUCT_CLOSE}:
         return None

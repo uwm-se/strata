@@ -99,6 +99,7 @@ class CudaKernelIL:
     body: Tuple[CudaStmt, ...]
     helpers: Tuple[CudaHelper, ...] = ()
     uses_structural_queue: bool = False
+    direct_spawn_arch_ids: Tuple[int, ...] = ()
 
     def to_record(self) -> dict:
         return {
@@ -116,6 +117,7 @@ class CudaKernelIL:
             "body": [s.to_record() for s in self.body],
             "helpers": [h.to_record() for h in self.helpers],
             "uses_structural_queue": bool(self.uses_structural_queue),
+            "direct_spawn_arch_ids": [int(arch_id) for arch_id in self.direct_spawn_arch_ids],
         }
 
 

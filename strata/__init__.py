@@ -3,7 +3,17 @@ from .backends.cupy_backend.strata_jit import configure_jit_backend, current_jit
 from .backends.gpu_ops import get_jit_cache, set_backend as set_gpu_backend
 from .sim import Simulation
 from .frontend.decorators import BUFFER_LENGTH, DEVICE, ENTITY_ROWS, SCALAR, component, resource, system
-from .frontend.device import atomic_add, alloc_list_slot, buffer, claim_slot, cos, release_slot, sin, sqrt
+from .frontend.device import (
+    alloc_list_slot,
+    atomic_add,
+    block_barrier,
+    buffer,
+    claim_slot,
+    cos,
+    release_slot,
+    sin,
+    sqrt,
+)
 from .frontend.structural import add_component, destroy_entity, remove_component, spawn_entity
 from .frontend.query import all, exact
 from .frontend.types import f32, i32, u8
@@ -24,6 +34,7 @@ __all__ = [
     "system",
     "buffer",
     "atomic_add",
+    "block_barrier",
     "spawn_entity",
     "destroy_entity",
     "add_component",

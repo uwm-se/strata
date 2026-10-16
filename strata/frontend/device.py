@@ -23,6 +23,10 @@ def atomic_add(_buffer, *_args):
     raise RuntimeError("strata.atomic_add is only valid inside device systems")
 
 
+def block_barrier():
+    raise RuntimeError("strata.block_barrier is only valid inside device systems")
+
+
 def sqrt(_value):
     raise RuntimeError("strata.sqrt is only valid inside device systems")
 

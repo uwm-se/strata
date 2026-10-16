@@ -116,6 +116,7 @@ def _push_host_to_gpu(world, arch) -> None:
         }
         for key in arch.columns_cpu:
             arch.column(key).residency = Residency.DEVICE
+        world.device_bind_generation = int(getattr(world, "device_bind_generation", 0)) + 1
 
 
 def compact_archetype(world, arch, policy) -> dict:

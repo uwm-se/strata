@@ -25,18 +25,23 @@ class PagingManager:
         world,
         *,
         device_budget_bytes=None,
+        resident_frames=None,
         pin_host=True,
         automatic=True,
         headroom_bytes=0,
     ):
         self.world = world
         self.device_budget_bytes = device_budget_bytes
+        self.resident_frames = None if resident_frames is None else int(resident_frames)
         self.pin_host = pin_host
         self.automatic = bool(automatic)
         self.headroom_bytes = int(headroom_bytes or 0)
         self.copy_stream = gpu_ops.create_stream(non_blocking=True)
         self.compute_stream = gpu_ops.create_stream(non_blocking=True)
         self._touch_step: dict[str, int] = {}
+        self._touch_clock: dict[str, int] = {}
+        self._clock = 0
+        self._dirty_chunks: set[tuple[int, int]] = set()
         self._pinned: dict[str, object] = {}
         self._device_bytes = 0
         self._peak_device_bytes = 0
@@ -68,10 +73,12 @@ class PagingManager:
         self._touch_step[f"arch{int(arch.id)}"] = int(step)
 
     def record_row_chunk_touch(self, arch, chunk_idx: int, step: int) -> None:
-        self._touch_step[chunk_page_id(int(arch.id), int(chunk_idx))] = int(step)
+        self.record_touch(chunk_page_id(int(arch.id), int(chunk_idx)), step)
 
     def record_touch(self, page_id: str, step: int) -> None:
         self._touch_step[page_id] = int(step)
+        self._clock += 1
+        self._touch_clock[page_id] = self._clock
 
     def _available_device_bytes(self) -> int:
         free_bytes, _total = gpu_ops.mem_get_info()
@@ -141,10 +148,16 @@ class PagingManager:
             owner.free()
 
     def _pinned_host_view(self, page_id: str, host: np.ndarray):
+        host = np.ascontiguousarray(host)
         cached = self._pinned.get(page_id)
         if cached is not None:
-            return cached[1]
-        host = np.ascontiguousarray(host)
+            _owner, view = cached
+            if view.shape == host.shape and view.dtype == host.dtype:
+                view[...] = host
+                return view
+            gpu_ops.device_synchronize()
+            self._release_pinned_entry(cached)
+            self._pinned.pop(page_id, None)
         nbytes = int(host.nbytes)
         if gpu_ops.current_backend() == "cuda":
             ptr = int(gpu_ops.alloc_pinned(nbytes))
@@ -174,12 +187,17 @@ class PagingManager:
         return gpu
 
     def _upload_row_chunk(self, arch, chunk_idx: int, *, step: int, stream=None) -> bool:
-        if self.is_row_chunk_resident(arch, chunk_idx):
-            self.record_row_chunk_touch(arch, chunk_idx, step)
-            return False
-
         chunk_rows = self._chunk_rows_for(arch)
         start, end = chunk_row_range(arch, chunk_idx, chunk_rows)
+        expected = int(end) - int(start)
+        if self.is_row_chunk_resident(arch, chunk_idx):
+            resident = arch.row_chunk_gpu.get(int(chunk_idx), {})
+            sample = next(iter(resident.values()), None)
+            if sample is not None and int(sample.shape[0]) == expected:
+                self.record_row_chunk_touch(arch, chunk_idx, step)
+                return False
+            self._evict_row_chunk(arch, chunk_idx, stream=stream, count_eviction=False)
+
         page_id = chunk_page_id(int(arch.id), int(chunk_idx))
         stream = stream or self.copy_stream
 
@@ -202,35 +220,54 @@ class PagingManager:
         self.record_row_chunk_touch(arch, chunk_idx, step)
         return True
 
+    def _host_slice_for_gpu_chunk(self, arch, key, gpu, chunk_idx: int):
+        """Host rows that overlap this GPU page (page length may lag table grow)."""
+        gpu_n = int(gpu.shape[0])
+        chunk_rows = self._chunk_rows_for(arch)
+        if chunk_rows is None:
+            start = 0
+        else:
+            start, _end = chunk_row_range(arch, chunk_idx, chunk_rows)
+        cpu = arch.entity_ids_cpu if key == "__entity_ids__" else arch.columns_cpu[key]
+        end = min(int(start) + gpu_n, int(cpu.shape[0]))
+        start = min(int(start), end)
+        return cpu[start:end]
+
+    def _download_gpu_into_host(self, host, gpu, *, stream) -> None:
+        if host.size == 0:
+            if gpu_ops.current_backend() == "cuda" and hasattr(gpu, "release"):
+                gpu.release()
+            else:
+                del gpu
+            return
+        downloaded = gpu.get()
+        n = min(int(host.shape[0]), int(downloaded.shape[0]))
+        if n:
+            host[:n] = downloaded[:n]
+        if gpu_ops.current_backend() == "cuda" and hasattr(gpu, "release"):
+            gpu.release()
+        else:
+            del gpu
+
     def _evict_row_chunk(self, arch, chunk_idx: int, *, stream=None, count_eviction: bool = True) -> None:
         if not self.is_row_chunk_resident(arch, chunk_idx):
             return
+        # Kernels launched on the default stream may still be reading this page,
+        # and the non-blocking copy stream may still be reading its pinned buffer.
+        gpu_ops.device_synchronize()
         stream = stream or self.copy_stream
         page_id = chunk_page_id(int(arch.id), int(chunk_idx))
         columns = arch.row_chunk_gpu.pop(int(chunk_idx), {})
         arch.row_chunk_resident.discard(int(chunk_idx))
 
-        chunk_rows = self._chunk_rows_for(arch)
-        start, end = chunk_row_range(arch, chunk_idx, chunk_rows)
-
         for key, gpu in columns.items():
-            if key == "__entity_ids__":
-                host = arch.entity_ids_cpu[start:end]
-            else:
-                host = arch.columns_cpu[key][start:end]
-            if gpu_ops.current_backend() == "cuda" and hasattr(gpu, "release"):
-                from ..cuda_driver import memcpy_d2h_async
-
-                memcpy_d2h_async(np.ascontiguousarray(host), gpu, stream=stream.handle)
-                stream.synchronize()
-                gpu.release()
-            else:
-                host[...] = gpu.get()
-                del gpu
+            host = self._host_slice_for_gpu_chunk(arch, key, gpu, chunk_idx)
+            nbytes = int(gpu.nbytes) if hasattr(gpu, "nbytes") else int(np.prod(host.shape) * host.dtype.itemsize)
+            self._download_gpu_into_host(host, gpu, stream=stream)
             if self.pin_host:
                 cached = self._pinned.pop(f"{page_id}:{key}", None)
                 self._release_pinned_entry(cached)
-            self._device_bytes = max(0, self._device_bytes - int(np.prod(host.shape) * host.dtype.itemsize))
+            self._device_bytes = max(0, self._device_bytes - int(nbytes))
             self._note_device_bytes()
             if key != "__entity_ids__":
                 arch.column(key).residency = Residency.HOST
@@ -337,12 +374,12 @@ class PagingManager:
                     page = chunk_page_id(int(arch.id), int(chunk_idx))
                     if page in exclude:
                         continue
-                    candidates.append((self._touch_step.get(page, 0), arch, chunk_idx))
+                    candidates.append((self._touch_clock.get(page, 0), arch, chunk_idx))
             elif self.is_archetype_resident(arch):
                 page = f"arch{int(arch.id)}"
                 if page in exclude:
                     continue
-                candidates.append((self._touch_step.get(page, 0), arch, None))
+                candidates.append((self._touch_clock.get(page, 0), arch, None))
         if not candidates:
             return False
         candidates.sort(key=lambda item: item[0])
@@ -353,6 +390,87 @@ class PagingManager:
             self._evict_row_chunk(arch, int(chunk_idx), stream=stream, count_eviction=False)
         self._eviction_count += 1
         return True
+
+    def _resident_row_chunk_count(self) -> int:
+        return sum(len(getattr(arch, "row_chunk_resident", ())) for arch in self.world.archetypes.values())
+
+    def _evict_lru_row_chunk(self, *, exclude: set[str], stream=None) -> bool:
+        """Evict the least-recently-used row-chunk. Small unchunked tables are not frames."""
+        candidates = []
+        for arch in self.world.archetypes.values():
+            if not self._use_row_chunks(arch):
+                continue
+            for chunk_idx in list(getattr(arch, "row_chunk_resident", ())):
+                page = chunk_page_id(int(arch.id), int(chunk_idx))
+                if page in exclude:
+                    continue
+                candidates.append((self._touch_clock.get(page, 0), arch, int(chunk_idx)))
+        if not candidates:
+            return False
+        candidates.sort(key=lambda item: item[0])
+        _last, arch, chunk_idx = candidates[0]
+        self._evict_row_chunk(arch, chunk_idx, stream=stream, count_eviction=True)
+        return True
+
+    def _ensure_frame_available(self, *, exclude_pages: set[str], stream=None) -> None:
+        limit = self.resident_frames
+        if limit is None:
+            return
+        while self._resident_row_chunk_count() + 1 > int(limit):
+            if not self._evict_lru_row_chunk(exclude=exclude_pages, stream=stream):
+                break
+
+    def note_host_row_written(self, arch, row: int) -> None:
+        chunk_rows = self._chunk_rows_for(arch)
+        if chunk_rows is None or int(row) < 0:
+            return
+        self._dirty_chunks.add((int(arch.id), int(row) // int(chunk_rows)))
+
+    def writeback_resident_chunks(self) -> None:
+        """Copy resident row-chunks onto the host without releasing their frames."""
+        gpu_ops.device_synchronize()
+        for arch in self.world.archetypes.values():
+            if not self._use_row_chunks(arch):
+                continue
+            for chunk_idx in list(getattr(arch, "row_chunk_resident", ())):
+                self._writeback_row_chunk(arch, int(chunk_idx))
+
+    def _writeback_row_chunk(self, arch, chunk_idx: int) -> None:
+        columns = arch.row_chunk_gpu.get(int(chunk_idx), {})
+        for key, gpu in columns.items():
+            host = self._host_slice_for_gpu_chunk(arch, key, gpu, chunk_idx)
+            if host.size == 0:
+                continue
+            downloaded = gpu.get()
+            n = min(int(host.shape[0]), int(downloaded.shape[0]))
+            if n:
+                host[:n] = downloaded[:n]
+
+    def refresh_dirty_resident_chunks(self) -> None:
+        """Copy host rows changed by structural apply back into frames that stayed resident."""
+        dirty = self._dirty_chunks
+        self._dirty_chunks = set()
+        if not dirty:
+            return
+        gpu_ops.device_synchronize()
+        for arch_id, chunk_idx in dirty:
+            arch = self.world.archetype_ids.get(int(arch_id))
+            if arch is None or not self.is_row_chunk_resident(arch, chunk_idx):
+                continue
+            self._refresh_resident_chunk(arch, int(chunk_idx))
+
+    def _refresh_resident_chunk(self, arch, chunk_idx: int) -> None:
+        columns = arch.row_chunk_gpu.get(int(chunk_idx), {})
+        chunk_rows = self._chunk_rows_for(arch)
+        start, _end = chunk_row_range(arch, chunk_idx, chunk_rows)
+        for key, gpu in columns.items():
+            cpu = arch.entity_ids_cpu if key == "__entity_ids__" else arch.columns_cpu[key]
+            n = int(gpu.shape[0])
+            host = np.ascontiguousarray(cpu[int(start) : int(start) + n])
+            if gpu_ops.current_backend() == "cuda":
+                gpu.upload(host)
+            else:
+                gpu.set(host)
 
     def evict_archetype_to_host(self, arch, *, stream=None) -> None:
         if self._use_row_chunks(arch):
@@ -413,11 +531,18 @@ class PagingManager:
             return
         needed = self._estimate_chunk_upload_bytes(arch, chunk_idx)
         page = chunk_page_id(int(arch.id), int(chunk_idx))
+        if self.resident_frames is not None:
+            self._ensure_frame_available(exclude_pages={page}, stream=stream)
         if needed > 0:
             self._ensure_device_memory(needed, exclude_pages={page}, stream=stream)
-        if self.device_budget_bytes is not None:
+        # A byte budget without a frame pool still streams one chunk at a time.
+        # A frame pool evicts only the LRU chunk that does not fit.
+        if self.device_budget_bytes is not None and self.resident_frames is None:
             self.evict_row_chunks_except(arch, chunk_idx, stream=stream)
         self._upload_row_chunk(arch, chunk_idx, step=step, stream=stream)
+        # Uploads use a non-blocking stream. The kernel is launched on the
+        # default stream, which does not wait for that copy.
+        stream.synchronize()
 
     def ensure_archetypes_resident(self, archs, *, step: int, stream=None) -> None:
         stream = stream or self.copy_stream
@@ -431,6 +556,17 @@ class PagingManager:
             unique.append(arch)
 
         if any(self._use_row_chunks(arch) for arch in unique):
+            if self.resident_frames is not None:
+                plain = []
+                for arch in unique:
+                    if self._use_row_chunks(arch):
+                        for chunk_idx in self.live_chunk_indices(arch):
+                            self.ensure_row_chunk_resident(arch, chunk_idx, step=step, stream=stream)
+                    else:
+                        plain.append(arch)
+                if plain:
+                    self.ensure_archetypes_resident(plain, step=step, stream=stream)
+                return
             protect_pages = set()
             to_load = []
             for arch in unique:
@@ -589,10 +725,9 @@ class PagingManager:
         self.ensure_world_archetypes_resident(step=step)
 
     def invalidate_archetype_page(self, arch) -> None:
-        if self._use_row_chunks(arch):
-            self.release_row_chunks(arch)
-            arch.row_chunk_gpu.clear()
-            arch.row_chunk_resident.clear()
+        self.release_row_chunks(arch)
+        arch.row_chunk_gpu.clear()
+        arch.row_chunk_resident.clear()
         self._touch_step.pop(f"arch{int(arch.id)}", None)
         prefix = f"arch{int(arch.id)}:"
         for page_id in list(self._pinned.keys()):
@@ -609,6 +744,7 @@ class PagingManager:
             "paging_device_bytes_tracked": int(self._device_bytes),
             "paging_peak_device_bytes": int(self._peak_device_bytes),
             "paging_device_budget_bytes": self.device_budget_bytes,
+            "paging_resident_frames": self.resident_frames,
             "paging_archetypes_on_device": resident_tables,
             "paging_row_chunks_on_device": int(resident_chunks),
             "paging_chunk_rows": getattr(self.world.paging_config, "chunk_rows", None),

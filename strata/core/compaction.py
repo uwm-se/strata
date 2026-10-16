@@ -11,6 +11,7 @@ class CompactionPolicy:
 
     every_n_steps: int = 10
     min_fill_ratio: float = 0.0
+    compact_if_holes: bool = False
     shrink_enabled: bool = True
     shrink_max_fill_ratio: float = 0.5
     shrink_headroom_factor: float = 2.0
@@ -22,6 +23,8 @@ class CompactionPolicy:
         if step <= 0 or (step % self.every_n_steps) != 0:
             return False
         if capacity <= 0:
+            return False
+        if self.compact_if_holes and int(live) >= int(capacity):
             return False
         fill = live / float(capacity)
         return fill >= self.min_fill_ratio

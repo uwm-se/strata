@@ -11,6 +11,7 @@ def _slim_storage_op(op: StorageOpIR) -> dict:
         "table": int(op.table.archetype_id),
         "min_rows": int(op.min_rows),
         "reason": op.reason,
+        "max_new_rows": None if op.max_new_rows is None else int(op.max_new_rows),
     }
 
 

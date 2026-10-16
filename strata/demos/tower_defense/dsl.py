@@ -1340,14 +1340,18 @@ def create_tower_defense_executable(
     paging_enabled=False,
     paging_automatic=True,
     paging_device_budget_bytes=None,
+    paging_resident_frames=None,
     paging_pin_host=True,
     paging_headroom_bytes=8 * 1024 * 1024,
     paging_chunk_rows=262144,
     compaction_every_n_steps=0,
+    compaction_if_holes=False,
     storage_grow_enabled=False,
+    enemy_initial_capacity=None,
     storage_check_fixed_capacity=False,
     attack_mode="path_index",
     tower_bullet_storage="buffer",
+    row_scoped_commands=True,
 ):
     enemy_capacity = int(enemy_capacity)
     total_enemies = int(total_enemies)
@@ -1379,6 +1383,8 @@ def create_tower_defense_executable(
     enable_projectiles = bool(enable_projectiles)
     if paging_device_budget_bytes is not None and int(paging_device_budget_bytes) < 0:
         raise ValueError("paging_device_budget_bytes must be non-negative")
+    if paging_resident_frames is not None and int(paging_resident_frames) < 1:
+        raise ValueError("paging_resident_frames must be positive")
     if int(paging_headroom_bytes) < 0:
         raise ValueError("paging_headroom_bytes must be non-negative")
     if int(paging_chunk_rows) <= 0:
@@ -1386,6 +1392,13 @@ def create_tower_defense_executable(
     compaction_every_n_steps = int(compaction_every_n_steps)
     if compaction_every_n_steps < 0:
         raise ValueError("compaction_every_n_steps must be non-negative")
+    if enemy_initial_capacity is None:
+        enemy_initial_capacity = enemy_capacity
+    enemy_initial_capacity = int(enemy_initial_capacity)
+    if enemy_initial_capacity <= 0:
+        raise ValueError("enemy_initial_capacity must be positive")
+    if enemy_initial_capacity > enemy_capacity:
+        raise ValueError("enemy_initial_capacity must be <= enemy_capacity")
     if attack_mode not in {"path_index", "active_scan"}:
         raise ValueError("attack_mode must be 'path_index' or 'active_scan'")
     if tower_bullet_storage not in {"buffer", "archetype"}:
@@ -1435,7 +1448,12 @@ def create_tower_defense_executable(
     sim.add_system(td_apply_damage)
 
     w = sim.world()
-    w.declare_archetype(ENEMY_SIGNATURE, capacity=enemy_capacity, growth_enabled=True)
+    w.declare_archetype(
+        ENEMY_SIGNATURE,
+        capacity=enemy_initial_capacity,
+        max_capacity=enemy_capacity,
+        growth_enabled=bool(storage_grow_enabled) or enemy_initial_capacity < enemy_capacity,
+    )
     w.declare_archetype(SPAWNER_SIGNATURE, capacity=1, growth_enabled=False)
     w.declare_archetype(TD_CONTROL_SIGNATURE, capacity=1, growth_enabled=False)
     w.declare_archetype(TD_PATH_INDEX_SIGNATURE, capacity=len(path_points), growth_enabled=False)
@@ -1455,6 +1473,11 @@ def create_tower_defense_executable(
             if paging_device_budget_bytes is not None
             else None
         ),
+        resident_frames=(
+            int(paging_resident_frames)
+            if paging_resident_frames is not None
+            else None
+        ),
         pin_host=bool(paging_pin_host),
         headroom_bytes=int(paging_headroom_bytes),
         chunk_rows=int(paging_chunk_rows),
@@ -1470,12 +1493,20 @@ def create_tower_defense_executable(
         command_capacity=max(enemy_capacity, 4096),
         allocation=GPU_STRUCTURAL_ALLOCATION,
     )
+    if not row_scoped_commands:
+        # One spawner row emits many spawn_entity calls per step. Row-scoped
+        # slots keep only the last of those. Dynamic slots keep each spawn.
+        w.configure_gpu_structural_row_scoped_commands(enabled=False, split_apply_by_stage=False)
     w.configure_gpu_storage(
         grow_enabled=bool(storage_grow_enabled),
         max_capacity=enemy_capacity + 1,
         check_fixed_capacity=bool(storage_check_fixed_capacity),
     )
-    w.configure_compaction(every_n_steps=compaction_every_n_steps)
+    w.configure_compaction(
+        every_n_steps=compaction_every_n_steps,
+        compact_if_holes=bool(compaction_if_holes),
+        shrink_enabled=not bool(storage_grow_enabled),
+    )
     w.create_buffer("td_path_points", path_points.astype(np.float32))
     w.create_buffer("td_towers", towers)
     w.create_buffer("td_enemy_pos_view", np.zeros((enemy_capacity, 2), dtype=np.float32))

@@ -164,6 +164,9 @@ class AstToStrataIL(ast.NodeVisitor):
             if name == "atomic_add":
                 self._emit_atomic_add(call)
                 return
+            if name == "block_barrier":
+                self._emit(StmtIL(op="barrier"))
+                return
             if name == "release_slot":
                 self._emit_release_slot(call)
                 return
@@ -184,6 +187,17 @@ class AstToStrataIL(ast.NodeVisitor):
     def visit_Assign(self, node: ast.Assign) -> None:
         if len(node.targets) != 1:
             raise NotImplementedError("Only single-target assignment is supported")
+        if (
+            isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "atomic_add"
+        ):
+            target = node.targets[0]
+            if not isinstance(target, ast.Name):
+                raise NotImplementedError("atomic_add result must be a local")
+            self.local_types[target.id] = "i32"
+            self._emit_atomic_add(node.value, result_name=target.id)
+            return
         rhs = self.expr(node.value)
         target = node.targets[0]
         if isinstance(target, ast.Name):
@@ -397,7 +411,7 @@ class AstToStrataIL(ast.NodeVisitor):
             )
         )
 
-    def _emit_atomic_add(self, call: ast.Call) -> None:
+    def _emit_atomic_add(self, call: ast.Call, result_name: str | None = None) -> None:
         if len(call.args) != 3:
             raise ValueError("atomic_add expects (buffer, index, value)")
         buffer_node, index_node, value_node = call.args
@@ -409,17 +423,15 @@ class AstToStrataIL(ast.NodeVisitor):
         else:
             indices = (self.expr(index_node),)
         value = self.expr(value_node)
-        self._emit(
-            StmtIL(
-                op="atomic.add",
-                effect={
-                    "buffer": buffer_node.id,
-                    "ndim": spec.ndim,
-                    "indices": [v.to_record() for v in indices],
-                    "value": value.to_record(),
-                },
-            )
-        )
+        effect = {
+            "buffer": buffer_node.id,
+            "ndim": spec.ndim,
+            "indices": [v.to_record() for v in indices],
+            "value": value.to_record(),
+        }
+        if result_name is not None:
+            effect["result"] = result_name
+        self._emit(StmtIL(op="atomic.add", effect=effect))
 
     def _emit_release_slot(self, call: ast.Call) -> None:
         if len(call.args) != 3:

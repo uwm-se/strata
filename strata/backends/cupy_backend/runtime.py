@@ -14,7 +14,8 @@ from .structural import (
     clear_step_structural_state,
     emit_structural_apply_op,
     read_structural_pending,
-    structural_apply_scan_bounds,
+    structural_apply_scan_ranges,
+    uses_row_scoped_command_buffer,
 )
 
 from .upload import upload_world
@@ -349,6 +350,36 @@ class CuPyExecutable:
 
 
 
+    def _execute_profiled_ops(self, stage):
+        names = list(stage.get("system_names") or [])
+        ops = stage["ops"]
+        part_names = {
+            "sk_reset_grid": "target_clear",
+            "sk_bin": "target_bin",
+            "sk_select": "target_select",
+        }
+        if len(names) != len(ops) or any(name not in part_names for name in names):
+            self._execute_compute_ops(stage)
+            return
+        for name, op in zip(names, ops):
+            start_event = gpu_ops.create_event()
+            end_event = gpu_ops.create_event()
+            start_event.record()
+            op(self.world)
+            end_event.record()
+            self._queue_stage_event(
+                {
+                    "name": part_names[name],
+                    "execution_domain": "device",
+                    "ops": [op],
+                    "system_names": [name],
+                },
+                start_event,
+                end_event,
+            )
+
+
+
     def _execute_stage(self, stage):
 
         self._run_memory_ops(stage.get("mem_ops_before", []))
@@ -373,7 +404,10 @@ class CuPyExecutable:
 
             start_event.record()
 
-            self._execute_compute_ops(stage)
+            if stage.get("name") == "target":
+                self._execute_profiled_ops(stage)
+            else:
+                self._execute_compute_ops(stage)
 
             end_event.record()
             self._queue_stage_event(stage, start_event, end_event)
@@ -426,13 +460,13 @@ class CuPyExecutable:
 
             return False
 
-        if not read_structural_pending(self.world):
-
-            return False
-
-        reported = int(self.world.gpu_structural_state["cmd_count"].get()[0])
-        scan_start, scan_end, reset_cmd_count = structural_apply_scan_bounds(
-            self.world, stage, dynamic_count=reported
+        if uses_row_scoped_command_buffer(self.world):
+            global_base = int(getattr(self.world, "gpu_structural_global_cmd_base", 0) or 0)
+            reported = max(0, int(self.world.gpu_structural_command_capacity) - global_base)
+        else:
+            reported = int(self.world.gpu_structural_command_capacity)
+        scan_ranges = structural_apply_scan_ranges(
+            self.world, stage, dynamic_count=reported, bound="capacity"
         )
 
         if stage is not None:
@@ -448,9 +482,7 @@ class CuPyExecutable:
             self.gpu_structural_apply_op(
                 self.world,
                 spawn_budget=spawn_budget,
-                scan_start=scan_start,
-                scan_end=scan_end,
-                reset_cmd_count=reset_cmd_count,
+                scan_ranges=scan_ranges,
             )
 
             self._clear_pending_structural_cache()
@@ -468,9 +500,7 @@ class CuPyExecutable:
         self.gpu_structural_apply_op(
             self.world,
             spawn_budget=spawn_budget,
-            scan_start=scan_start,
-            scan_end=scan_end,
-            reset_cmd_count=reset_cmd_count,
+            scan_ranges=scan_ranges,
         )
 
         end_event.record()
@@ -505,6 +535,10 @@ class CuPyExecutable:
 
             return False
 
+        gate = getattr(self.world, "structural_apply_gate", None)
+        if gate is not None and not gate(stage):
+            return False
+
         defer_structural = self.world.defer_structural_until_step_end
 
         if defer_structural and stage_index != last_stage_index:
@@ -513,7 +547,19 @@ class CuPyExecutable:
 
         return self._apply_gpu_structural_commands(stage, spawn_budget=spawn_budget)
 
+    def consume_structural_if_pending(self, stage_name: str) -> bool:
+        """Apply one stage's structural commands when the device flag is set.
 
+        The caller has already synchronized the device. Stages whose gate skipped
+        the in-step flush use this so the flush kernel runs only after a command
+        was actually queued.
+        """
+        if not read_structural_pending(self.world):
+            return False
+        for stage in self.compiled_plan["stages"]:
+            if stage.get("name") == stage_name:
+                return self._apply_gpu_structural_commands(stage, spawn_budget=None)
+        return False
 
     def _refresh_plan_if_needed(self):
 

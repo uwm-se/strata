@@ -564,8 +564,8 @@ def parse_args(argv):
     return parser.parse_args(argv)
 
 
-if __name__ == "__main__":
-    args = parse_args(sys.argv[1:])
+def main(argv):
+    args = parse_args(argv)
     if args.case:
         from strata.demos._shared.cli import resolve_csv_path
 
@@ -623,3 +623,7 @@ if __name__ == "__main__":
         from strata.demos._shared.cli import emit_report
 
         emit_report(report, args=args)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -13,6 +13,7 @@ def _attach_paging(world):
     world.paging = PagingManager(
         world,
         device_budget_bytes=cfg.resolved_budget(),
+        resident_frames=cfg.resident_frames,
         pin_host=cfg.pin_host,
         automatic=cfg.automatic,
         headroom_bytes=cfg.headroom_bytes,
@@ -63,4 +64,5 @@ def upload_world(world):
     for arch in world.archetypes.values():
         arch.row_chunk_gpu = {}
         arch.row_chunk_resident = set()
+    world.device_bind_generation = int(getattr(world, "device_bind_generation", 0)) + 1
     return world

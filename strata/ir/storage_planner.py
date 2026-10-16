@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import ast
 from typing import Optional, Tuple
 
 from .compaction_planner import build_compaction_plan
-from .memory_planner import _system_uses_structural
+from .memory_planner import _match_archetypes, _system_uses_structural
 from .nodes import SystemIR
 from .storage_nodes import (
     CapacityPolicy,
@@ -141,13 +142,90 @@ def _ensure_spawn_room_op(desc: TableDescriptorIR, *, reason: str) -> StorageOpI
     )
 
 
-def _grow_op(desc: TableDescriptorIR, *, reason: str) -> StorageOpIR:
+def _grow_op(desc: TableDescriptorIR, *, reason: str, max_new_rows: Optional[int] = None) -> StorageOpIR:
     return StorageOpIR(
         kind=StorageOpKind.GROW,
         table=_table_ref(desc),
         min_rows=0,
         reason=reason,
+        max_new_rows=max_new_rows,
     )
+
+
+def _call_name(node: ast.AST) -> Optional[str]:
+    if not isinstance(node, ast.Call):
+        return None
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return None
+
+
+def _spawn_signatures(system_ir: SystemIR) -> Optional[Tuple[Tuple[str, ...], ...]]:
+    """Component-name signatures of each ``spawn_entity`` call, or None if one cannot be parsed."""
+    found = []
+    for node in ast.walk(ast.Module(body=list(system_ir.body_ast), type_ignores=[])):
+        if _call_name(node) != "spawn_entity":
+            continue
+        names = []
+        for arg in node.args:
+            if isinstance(arg, ast.Call) and isinstance(arg.func, ast.Name):
+                names.append(arg.func.id)
+            else:
+                return None
+        if not names:
+            return None
+        found.append(tuple(sorted(names)))
+    return tuple(found)
+
+
+def _one_slot_per_row_limit(world, arch) -> Optional[int]:
+    """Rows that can leave one surviving structural command, or None when the count is unbounded."""
+    capacity = int(arch.capacity or 0)
+    if capacity <= 0 or not arch.fixed_capacity:
+        return None
+    if (
+        getattr(world, "gpu_structural_indexed_commands", False)
+        and getattr(world, "structural_spawn_budget_signature", None) is not None
+    ):
+        return capacity
+    if not getattr(world, "gpu_structural_row_scoped_commands", False):
+        return None
+    if getattr(arch, "growth_enabled", False):
+        growable_max = int(getattr(world, "gpu_structural_row_scoped_growable_max", 0) or 0)
+        if growable_max <= 0 or capacity > growable_max:
+            return None
+    return capacity
+
+
+def _max_new_rows_for_table(world, desc: TableDescriptorIR, stage_systems: Tuple[SystemIR, ...]) -> Optional[int]:
+    """Upper bound on rows this stage can add to ``desc``.
+
+    Row-scoped and indexed emitters keep one command per row, so a spawn loop
+    on one row still adds at most one entity. Dynamic command slots are unbounded
+    here and return None, which forces a GPU read.
+    """
+    if world is None:
+        return None
+    target = tuple(desc.signature)
+    total = 0
+    for system_ir in stage_systems:
+        signatures = _spawn_signatures(system_ir)
+        if signatures is None:
+            return None
+        if target not in signatures:
+            continue
+        arches = _match_archetypes(world, system_ir.query)
+        if not arches:
+            return None
+        for arch in arches:
+            limit = _one_slot_per_row_limit(world, arch)
+            if limit is None:
+                return None
+            total += limit
+    return total
 
 
 def _grow_entity_pool_op(policy: StoragePolicyIR, *, reason: str) -> Optional[StorageOpIR]:
@@ -199,6 +277,7 @@ def build_stage_storage_plan(
     execution_domain: str,
     stage_systems: Tuple[SystemIR, ...],
     policy: StoragePolicyIR,
+    world=None,
 ) -> StageStoragePlanIR:
     before_structural: Tuple[StorageOpIR, ...] = ()
     if execution_domain == "device" and policy.gpu_resident:
@@ -208,7 +287,13 @@ def build_stage_storage_plan(
             for desc in targets:
                 ops.append(_ensure_spawn_room_op(desc, reason=f"pre_structural:{stage_name}"))
                 if desc.growth.enabled:
-                    ops.append(_grow_op(desc, reason=f"pre_structural:{stage_name}"))
+                    ops.append(
+                        _grow_op(
+                            desc,
+                            reason=f"pre_structural:{stage_name}",
+                            max_new_rows=_max_new_rows_for_table(world, desc, stage_systems),
+                        )
+                    )
             before_structural = tuple(ops)
 
     return StageStoragePlanIR(
@@ -224,6 +309,7 @@ def build_storage_plan(
     policy: StoragePolicyIR,
     system_irs: Tuple[SystemIR, ...],
     stage_specs: Tuple[dict, ...],
+    world=None,
 ) -> StoragePlanIR:
     systems_by_group = {}
     for system_ir in system_irs:
@@ -234,7 +320,7 @@ def build_storage_plan(
         group = spec["name"]
         domain = spec["execution_domain"]
         group_systems = tuple(systems_by_group.get(group, []))
-        stage_plans.append(build_stage_storage_plan(group, domain, group_systems, policy))
+        stage_plans.append(build_stage_storage_plan(group, domain, group_systems, policy, world=world))
 
     return StoragePlanIR(init_ops=build_init_storage_ops(policy), stages=tuple(stage_plans))
 
@@ -245,6 +331,6 @@ def build_dynamic_memory_plan(
     stage_specs: Tuple[dict, ...],
 ) -> DynamicMemoryPlanIR:
     policy = build_storage_policy(world)
-    storage = build_storage_plan(policy, system_irs, stage_specs)
+    storage = build_storage_plan(policy, system_irs, stage_specs, world)
     compaction = build_compaction_plan(world, policy)
     return DynamicMemoryPlanIR(policy=policy, storage=storage, compaction=compaction)

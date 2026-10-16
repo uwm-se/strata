@@ -106,11 +106,30 @@ def compile_storage_op(storage_op: StorageOpIR, policy: StoragePolicyIR):
             arch = _resolve_archetype(world_, table_ir)
             if not arch.fixed_capacity:
                 return
-            min_rows = max(int(storage_op.min_rows), live_count(arch) + pending_structural_count(world_))
-            target = compute_grow_capacity(world_, arch, min_rows, table_ir)
-            if target <= int(arch.capacity):
+            capacity = int(arch.capacity)
+            max_new = storage_op.max_new_rows
+            # Row-scoped spawn has a known upper bound, so the common case
+            # (room left for this stage) does not read live_count off the GPU.
+            if max_new is not None and capacity > 0:
+                bound = int(getattr(arch, "host_live_upper_bound", arch.size))
+                if bound + int(max_new) <= capacity:
+                    arch.host_live_upper_bound = bound + int(max_new)
+                    return
+            live = live_count(arch)
+            pending = pending_structural_count(world_)
+            extra = int(max_new) if max_new is not None else 1
+            min_rows = max(int(storage_op.min_rows), live + pending, live + extra)
+            target = compute_grow_capacity(
+                world_, arch, min_rows, table_ir, live=live, pending=pending
+            )
+            if target <= capacity:
+                arch.host_live_upper_bound = live + (int(max_new) if max_new is not None else 0)
                 return
-            summary = grow_archetype_table(world_, arch, min_rows, table_ir)
+            summary = grow_archetype_table(
+                world_, arch, min_rows, table_ir, live=live, pending=pending
+            )
+            added = int(max_new) if max_new is not None else 0
+            arch.host_live_upper_bound = min(int(arch.capacity), live + added)
             refresh = grow_entity_pool(world_, policy)
             _record_grow(
                 profile,

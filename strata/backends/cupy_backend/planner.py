@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ast
+
 from ...frontend.decorators import DEVICE
 from ...ir.lower_to_strata_il import build_strata_module, device_plan_binding
 from ...ir.lower_to_strata_cuda_il import build_cuda_module, lookup_cuda_kernel
@@ -20,6 +22,49 @@ def _compile_external(system_ir, world):
         raise ValueError(f"Unknown external kernel: {system_ir.external_name}")
     resolved_bindings = resolve_external_bindings(system_ir, world)
     return compiler(system_ir, world, resolved_bindings)
+
+
+_PROLOGUE_CLEAR_CALLS = frozenset({"spawn_entity", "add_component", "remove_component"})
+_STRUCTURAL_CALLS = _PROLOGUE_CLEAR_CALLS | {"destroy_entity"}
+
+
+def _structural_call_names(system_ir) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(ast.Module(body=list(system_ir.body_ast), type_ignores=[])):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name):
+            name = func.id
+        elif isinstance(func, ast.Attribute):
+            name = func.attr
+        else:
+            continue
+        if name in _STRUCTURAL_CALLS:
+            names.add(name)
+    return names
+
+
+def _prologue_clear_arch_ids(world, system_irs) -> tuple[int, ...]:
+    """Archetypes whose command slots are rewritten every step.
+
+    Destroy-only archetypes are omitted. Their command range is cleared by the
+    structural apply kernel when a destroy flush runs, and left untouched on
+    steps that queue no destroy.
+    """
+    if not getattr(world, "gpu_structural_row_scoped_commands", False):
+        return ()
+    ids: set[int] = set()
+    for system_ir in system_irs:
+        if system_ir.device_domain != "entity_rows":
+            continue
+        if not (_structural_call_names(system_ir) & _PROLOGUE_CLEAR_CALLS):
+            continue
+        query_archetypes = resolve_external_bindings(system_ir, world)["query_archetypes"]
+        for arch in query_archetypes:
+            if archetype_uses_row_scoped_slots(world, arch):
+                ids.add(int(arch.id))
+    return tuple(sorted(ids))
 
 
 def _stage_structural_row_archetype_ids(world, group_systems) -> tuple[int, ...]:
@@ -92,6 +137,7 @@ def _kernel_lowering_tag(world) -> str:
 def compile_plan(sim, system_irs):
     world = sim.world_obj
     system_irs_tuple = tuple(system_irs)
+    world.gpu_structural_prologue_clear_arch_ids = _prologue_clear_arch_ids(world, system_irs_tuple)
     kernel_lowering = _kernel_lowering_tag(world)
     # L1.5 → L1.6 lowering once; JIT and compiled_plan share the same CUDA-IL kernels.
     strata_il = build_strata_module(world, system_irs_tuple)

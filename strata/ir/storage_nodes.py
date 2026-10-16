@@ -137,6 +137,9 @@ class StorageOpIR:
     table: TableRef
     min_rows: int = 0
     reason: str = ""
+    # Surviving spawns this stage can add to ``table``.
+    # None means the count is not known and the runtime must read the GPU.
+    max_new_rows: Optional[int] = None
 
     def to_record(self) -> dict:
         return {
@@ -144,6 +147,7 @@ class StorageOpIR:
             "table": self.table.to_record(),
             "min_rows": self.min_rows,
             "reason": self.reason,
+            "max_new_rows": self.max_new_rows,
         }
 
 

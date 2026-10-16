@@ -27,11 +27,14 @@ class World:
         self.custom_cpu = self.buffers_cpu
         self.custom_gpu = self.buffers_gpu
         self.structure_version = 0
+        # Bumped when device pointers are replaced. Kernel launch caches rebuild.
+        self.device_bind_generation = 0
         self.gpu_structural_mode = False
         self.gpu_structural_allocation = "atomic"
         self.gpu_structural_command_capacity = 0
         self.gpu_entity_capacity = 0
         self.gpu_structural_state = {}
+        self.gpu_direct_spawn = False
         self.paging_config = PagingConfig()
         self.paging = None
         self.compaction = CompactionPolicy()
@@ -123,6 +126,7 @@ class World:
         enabled=True,
         automatic=True,
         device_budget_bytes=None,
+        resident_frames=None,
         pin_host=True,
         headroom_bytes=8 * 1024 * 1024,
         chunk_rows=262144,
@@ -131,6 +135,7 @@ class World:
             enabled=enabled,
             automatic=automatic,
             device_budget_bytes=device_budget_bytes,
+            resident_frames=resident_frames,
             pin_host=pin_host,
             headroom_bytes=headroom_bytes,
             chunk_rows=chunk_rows,
@@ -142,6 +147,7 @@ class World:
         *,
         every_n_steps=10,
         min_fill_ratio=0.0,
+        compact_if_holes=False,
         shrink_enabled=True,
         shrink_max_fill_ratio=0.5,
         shrink_headroom_factor=2.0,
@@ -150,6 +156,7 @@ class World:
         self.compaction = CompactionPolicy(
             every_n_steps=every_n_steps,
             min_fill_ratio=min_fill_ratio,
+            compact_if_holes=bool(compact_if_holes),
             shrink_enabled=shrink_enabled,
             shrink_max_fill_ratio=shrink_max_fill_ratio,
             shrink_headroom_factor=shrink_headroom_factor,

@@ -169,8 +169,8 @@ def parse_args(argv):
     return parser.parse_args(argv)
 
 
-if __name__ == "__main__":
-    args = parse_args(sys.argv[1:])
+def main(argv):
+    args = parse_args(argv)
     if args.repeat <= 0:
         raise ValueError("repeat must be positive")
 
@@ -186,3 +186,7 @@ if __name__ == "__main__":
         report["cases"][case_name] = summarize_case_runs(case_name, CASE_CONFIGS[case_name]["description"], runs)
 
     emit_report(report, args=args)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

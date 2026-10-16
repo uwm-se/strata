@@ -15,8 +15,14 @@ class PagingConfig:
     When ``automatic`` is True (default), chunks are uploaded on demand before
     kernels run. Eviction uses either:
 
-    - ``device_budget_bytes`` (tracked bytes resident on device), if set; or
-    - ``cudaMemGetInfo`` free VRAM vs ``headroom_bytes``, if no byte budget.
+    - ``resident_frames``: at most this many row-chunks stay on device. A miss
+      evicts the least-recently-used row-chunk and the working set is kept
+      across systems. Host structural apply writes resident chunks back and
+      refreshes the dirty ones instead of dropping them.
+    - ``device_budget_bytes`` (tracked bytes resident on device), if set and
+      ``resident_frames`` is unset. That path keeps one chunk of the archetype
+      at a time.
+    - ``cudaMemGetInfo`` free VRAM vs ``headroom_bytes``, if neither cap is set.
 
     Host keeps the full table in ``columns_cpu``. Large chunked tables use host
     structural apply (no full-GPU materialization).
@@ -28,6 +34,7 @@ class PagingConfig:
     enabled: bool = True
     automatic: bool = True
     device_budget_bytes: Optional[int] = None
+    resident_frames: Optional[int] = None
     pin_host: bool = True
     headroom_bytes: int = 8 * 1024 * 1024
     chunk_rows: Optional[int] = 262144

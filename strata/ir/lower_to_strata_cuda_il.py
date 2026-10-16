@@ -57,6 +57,70 @@ def payload_from_effect(effect: dict) -> dict[str, ValueIL]:
     return {key: value_from_record(val) for key, val in raw.items()}
 
 
+_VALUE_RECORD_KINDS = frozenset(
+    {"temp", "col", "local", "lit", "buf.load", "buf.len", "builtin", "res", "buffer"}
+)
+_USE_VALUE_ATTRS = ("lhs", "rhs", "test", "cond", "loop_start", "loop_stop", "operands")
+_USE_NESTED_ATTRS = ("then_body", "else_body", "loop_body", "instructions")
+
+
+def _walk_uses(node, visit) -> None:
+    """Visit values that are uses. A statement's result temp is a definition."""
+    if node is None or isinstance(node, (str, int, float, bool)):
+        return
+    if isinstance(node, ValueIL):
+        visit(node)
+        for index in node.indices:
+            _walk_uses(index, visit)
+        return
+    if isinstance(node, dict):
+        if node.get("kind") in _VALUE_RECORD_KINDS:
+            if node.get("kind") == "temp" and node.get("name"):
+                visit(ValueIL(kind="temp", type=str(node.get("type") or "i32"), name=node["name"]))
+            elif node.get("kind") == "col" and node.get("param") and node.get("field"):
+                visit(
+                    ValueIL(
+                        kind="col",
+                        type=str(node.get("type") or "i32"),
+                        param=node.get("param"),
+                        field=node.get("field"),
+                    )
+                )
+            for item in node.get("indices") or ():
+                _walk_uses(item, visit)
+            return
+        for val in node.values():
+            _walk_uses(val, visit)
+        return
+    if isinstance(node, (list, tuple)):
+        for item in node:
+            _walk_uses(item, visit)
+        return
+    for name in _USE_VALUE_ATTRS:
+        _walk_uses(getattr(node, name, None), visit)
+    for name in _USE_NESTED_ATTRS:
+        _walk_uses(getattr(node, name, None), visit)
+    _walk_uses(getattr(node, "effect", None), visit)
+
+
+def _collect_stored_cols(node, stored: set[tuple[str, str]]) -> None:
+    if node is None or isinstance(node, (str, int, float, bool, ValueIL)):
+        return
+    if isinstance(node, dict):
+        return
+    if isinstance(node, (list, tuple)):
+        for item in node:
+            _collect_stored_cols(item, stored)
+        return
+    op = getattr(node, "op", None)
+    lhs = getattr(node, "lhs", None)
+    if op in {OpKind.STORE, "store"} and isinstance(lhs, ValueIL) and lhs.kind == "col":
+        if lhs.param and lhs.field:
+            stored.add((lhs.param, lhs.field))
+    for name in _USE_NESTED_ATTRS:
+        _collect_stored_cols(getattr(node, name, None), stored)
+
+
 def _params_from_fn(fn: StrataFunctionIL) -> tuple[CudaParam, ...]:
     out: list[CudaParam] = []
     for rec in fn.params:
@@ -91,9 +155,20 @@ class StrataILToCudaILLowerer:
         self.indent = 0
         self.helpers: dict[str, str] = {}
         self.uses_structural_queue = False
+        self.direct_spawn_arch_ids: list[int] = []
         self._prefix_count_col_shadows: dict[tuple[str, str], str] = {}
+        self._temp_uses: dict[str, int] = {}
+        self._inlined: dict[str, str] = {}
+        self._hoist_stack: list[dict[tuple[str, str], str]] = []
+        self._hoist_seq = 0
+        self._inline_loops = 0
 
     def lower(self) -> CudaKernelIL:
+        self._temp_uses = self._count_temp_uses()
+        self._inlined = {}
+        self._hoist_stack = []
+        self._hoist_seq = 0
+        self._inline_loops = 0
         if self.fn.blocks:
             self._block_map = {block.label: block for block in self.fn.blocks}
             self._emit_cfg_from(self.fn.entry)
@@ -118,6 +193,7 @@ class StrataILToCudaILLowerer:
             body=tuple(self.stmts),
             helpers=helper_objs,
             uses_structural_queue=self.uses_structural_queue,
+            direct_spawn_arch_ids=tuple(self.direct_spawn_arch_ids),
         )
 
     def _emit_cfg_from(self, label: str, *, follow_merge: bool = True) -> None:
@@ -131,12 +207,16 @@ class StrataILToCudaILLowerer:
         if term.kind == TermKind.FOR_RANGE:
             start = self.value_code(term.loop_start) if term.loop_start else "0"
             stop = self.value_code(term.loop_stop) if term.loop_stop else "0"
+            self._begin_loop_hoists(term.loop_body)
             self._emit_for_begin(term.loop_var or "i", start, stop)
             self.indent += 1
+            self._inline_loops += 1
             for inner in term.loop_body:
                 self._lower_instr(inner)
+            self._inline_loops -= 1
             self.indent -= 1
             self._emit_for_end()
+            self._end_loop_hoists()
             return
         if term.kind == TermKind.BR:
             if term.cond is None:
@@ -197,9 +277,80 @@ class StrataILToCudaILLowerer:
             return "float"
         return "int"
 
+    def _count_temp_uses(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+
+        def visit(value: ValueIL) -> None:
+            if value.kind == "temp" and value.name:
+                counts[value.name] = counts.get(value.name, 0) + 1
+
+        if self.fn.blocks:
+            for block in self.fn.blocks:
+                for instr in block.instructions:
+                    _walk_uses(instr, visit)
+                _walk_uses(block.terminator, visit)
+        else:
+            for stmt in self.fn.body:
+                _walk_uses(stmt, visit)
+        return counts
+
+    def _contains_f32_literal(self, value: ValueIL) -> bool:
+        if value.kind == "lit" and value.type == "f32":
+            return True
+        return any(self._contains_f32_literal(index) for index in value.indices)
+
+    def _stash_inline(self, dest: str, operands: tuple, build) -> bool:
+        if self._inline_loops <= 0 or self._temp_uses.get(dest, 0) != 1:
+            return False
+        if any(self._contains_f32_literal(operand) for operand in operands):
+            return False
+        self._inlined[dest] = build()
+        return True
+
+    def _current_hoist(self, key: tuple[str, str]) -> str | None:
+        for frame in reversed(self._hoist_stack):
+            name = frame.get(key)
+            if name:
+                return name
+        return None
+
+    def _begin_loop_hoists(self, body) -> None:
+        frame: dict[tuple[str, str], str] = {}
+        if self.structural_mode != "prefix_count":
+            stored: set[tuple[str, str]] = set()
+            _collect_stored_cols(body, stored)
+            seen: set[tuple[str, str]] = set()
+
+            def visit(value: ValueIL) -> None:
+                if value.kind != "col" or not value.param or not value.field:
+                    return
+                key = (value.param, value.field)
+                if key in stored or key in seen or self._current_hoist(key):
+                    return
+                seen.add(key)
+                self._hoist_seq += 1
+                name = f"_h{self._hoist_seq}"
+                self._append(
+                    CudaStmt(
+                        op=CudaOpKind.DECL,
+                        indent=self.indent,
+                        c_type=self._c_type(value.type),
+                        dest=name,
+                        src=f"{value.param}_{value.field}[{self.row_index}]",
+                    )
+                )
+                frame[key] = name
+
+            _walk_uses(body, visit)
+        self._hoist_stack.append(frame)
+
+    def _end_loop_hoists(self) -> None:
+        self._hoist_stack.pop()
+
     def value_code(self, value: ValueIL) -> str:
         if value.kind == "temp":
-            return value.name or "t0"
+            name = value.name or "t0"
+            return self._inlined.pop(name, name)
         if value.kind == "lit":
             if value.type == "f32":
                 return repr(float(value.literal))
@@ -211,6 +362,9 @@ class StrataILToCudaILLowerer:
         if value.kind == "col":
             if self.structural_mode == "prefix_count":
                 return f"strata_shadow_{value.param}_{value.field}"
+            hoisted = self._current_hoist((value.param or "", value.field or ""))
+            if hoisted:
+                return hoisted
             return f"{value.param}_{value.field}[{self.row_index}]"
         if value.kind == "res":
             return value.field or ""
@@ -226,11 +380,21 @@ class StrataILToCudaILLowerer:
             return value.name or value.buffer or ""
         raise NotImplementedError(f"Unsupported value kind: {value.kind}")
 
+    def _buffer_stride(self, spec, axis: int) -> str | None:
+        buffers = getattr(self.world, "buffers_cpu", None)
+        if not buffers:
+            return None
+        arr = buffers.get(spec.world_name)
+        if arr is None or getattr(arr, "ndim", 0) <= axis:
+            return None
+        return str(int(arr.shape[axis]))
+
     def _buffer_index(self, spec, base_name: str, indices: list[str]) -> str:
         if spec.ndim == 1:
             return f"{base_name}[{indices[0]}]"
         if spec.ndim == 2:
-            return f"{base_name}[(({indices[0]}) * {base_name}_dim1) + ({indices[1]})]"
+            stride = self._buffer_stride(spec, 1) or f"{base_name}_dim1"
+            return f"{base_name}[(({indices[0]}) * {stride}) + ({indices[1]})]"
         raise NotImplementedError(f"Unsupported buffer ndim: {spec.ndim}")
 
     def _lower_instr(self, instr: InstrIL) -> None:
@@ -276,75 +440,98 @@ class StrataILToCudaILLowerer:
         if op == OpKind.BINOP and instr.result and instr.lhs and instr.rhs:
             binop = (instr.effect or {}).get("binop", "add")
             cuda_op = _BINOP_CUDA.get(binop, binop)
-            left = self.value_code(instr.lhs)
-            right = self.value_code(instr.rhs)
+            dest = instr.result.name or "t0"
             ctype = self._c_type(instr.result.type)
-            dest = instr.result.name or "t0"
-            self._append(
-                CudaStmt(
-                    op=CudaOpKind.DECL,
-                    indent=self.indent,
-                    c_type=ctype,
-                    dest=dest,
-                    text=f"({left} {cuda_op} {right})",
-                )
-            )
-            return
-        if op == OpKind.CMP and instr.result and instr.lhs and instr.rhs:
-            cmp_op = (instr.effect or {}).get("cmp", "eq")
-            cuda_op = _CMP_CUDA.get(cmp_op, cmp_op)
-            left = self.value_code(instr.lhs)
-            right = self.value_code(instr.rhs)
-            dest = instr.result.name or "t0"
-            self._append(
-                CudaStmt(
-                    op=CudaOpKind.DECL,
-                    indent=self.indent,
-                    c_type="int",
-                    dest=dest,
-                    text=f"({left} {cuda_op} {right})",
-                )
-            )
-            return
-        if op == OpKind.BOOLOP and instr.result:
-            joiner = "&&" if (instr.effect or {}).get("boolop") == "and" else "||"
-            parts = [self.value_code(value_from_record(v)) for v in (instr.effect or {}).get("values", [])]
-            dest = instr.result.name or "t0"
-            self._append(
-                CudaStmt(
-                    op=CudaOpKind.DECL,
-                    indent=self.indent,
-                    c_type="int",
-                    dest=dest,
-                    text=f"({f' {joiner} '.join(parts)})",
-                )
-            )
-            return
-        if op == OpKind.UNARY and instr.result and instr.operands:
-            operand = self.value_code(instr.operands[0])
-            unary = (instr.effect or {}).get("unary", "neg")
-            dest = instr.result.name or "t0"
-            if unary == "not":
-                self._append(
-                    CudaStmt(
-                        op=CudaOpKind.DECL,
-                        indent=self.indent,
-                        c_type="int",
-                        dest=dest,
-                        text=f"(!{operand})",
-                    )
-                )
-            else:
-                ctype = self._c_type(instr.result.type)
+            operands = (instr.lhs, instr.rhs)
+
+            def build_binop() -> str:
+                return f"({self.value_code(instr.lhs)} {cuda_op} {self.value_code(instr.rhs)})"
+
+            if not self._stash_inline(dest, operands, build_binop):
                 self._append(
                     CudaStmt(
                         op=CudaOpKind.DECL,
                         indent=self.indent,
                         c_type=ctype,
                         dest=dest,
-                        text=f"(-{operand})",
+                        text=build_binop(),
                     )
                 )
+            return
+        if op == OpKind.CMP and instr.result and instr.lhs and instr.rhs:
+            cmp_op = (instr.effect or {}).get("cmp", "eq")
+            cuda_op = _CMP_CUDA.get(cmp_op, cmp_op)
+            dest = instr.result.name or "t0"
+            operands = (instr.lhs, instr.rhs)
+
+            def build_cmp() -> str:
+                return f"({self.value_code(instr.lhs)} {cuda_op} {self.value_code(instr.rhs)})"
+
+            if not self._stash_inline(dest, operands, build_cmp):
+                self._append(
+                    CudaStmt(
+                        op=CudaOpKind.DECL,
+                        indent=self.indent,
+                        c_type="int",
+                        dest=dest,
+                        text=build_cmp(),
+                    )
+                )
+            return
+        if op == OpKind.BOOLOP and instr.result:
+            joiner = "&&" if (instr.effect or {}).get("boolop") == "and" else "||"
+            raw_values = (instr.effect or {}).get("values", [])
+            operands = tuple(value_from_record(v) for v in raw_values)
+            dest = instr.result.name or "t0"
+
+            def build_boolop() -> str:
+                parts = [self.value_code(value) for value in operands]
+                return f"({f' {joiner} '.join(parts)})"
+
+            if not self._stash_inline(dest, operands, build_boolop):
+                self._append(
+                    CudaStmt(
+                        op=CudaOpKind.DECL,
+                        indent=self.indent,
+                        c_type="int",
+                        dest=dest,
+                        text=build_boolop(),
+                    )
+                )
+            return
+        if op == OpKind.UNARY and instr.result and instr.operands:
+            unary = (instr.effect or {}).get("unary", "neg")
+            dest = instr.result.name or "t0"
+            operands = instr.operands
+
+            def build_unary() -> str:
+                operand = self.value_code(instr.operands[0])
+                if unary == "not":
+                    return f"(!{operand})"
+                return f"(-{operand})"
+
+            if not self._stash_inline(dest, operands, build_unary):
+                text = build_unary()
+                if unary == "not":
+                    self._append(
+                        CudaStmt(
+                            op=CudaOpKind.DECL,
+                            indent=self.indent,
+                            c_type="int",
+                            dest=dest,
+                            text=text,
+                        )
+                    )
+                else:
+                    self._append(
+                        CudaStmt(
+                            op=CudaOpKind.DECL,
+                            indent=self.indent,
+                            c_type=self._c_type(instr.result.type),
+                            dest=dest,
+                            text=text,
+                        )
+                    )
             return
         if op == OpKind.CALL and instr.result:
             self._lower_call(instr)
@@ -371,17 +558,24 @@ class StrataILToCudaILLowerer:
         if op == OpKind.FOR_RANGE:
             start = self.value_code(instr.loop_start) if instr.loop_start else "0"
             stop = self.value_code(instr.loop_stop) if instr.loop_stop else "0"
+            self._begin_loop_hoists(instr.loop_body)
             self._emit_for_begin(instr.loop_var or "i", start, stop)
             self.indent += 1
+            self._inline_loops += 1
             for inner in instr.loop_body:
                 self._lower_instr(inner)
+            self._inline_loops -= 1
             self.indent -= 1
             self._emit_for_end()
+            self._end_loop_hoists()
             return
         if op in {OpKind.BREAK, OpKind.CONTINUE}:
             self._append(
                 CudaStmt(op=CudaOpKind.BREAK if op == OpKind.BREAK else CudaOpKind.CONTINUE, indent=self.indent)
             )
+            return
+        if op == OpKind.BARRIER:
+            self._emit_line("__syncthreads();")
             return
         raise NotImplementedError(f"Unsupported StrataIL instr: {op}")
 
@@ -520,12 +714,16 @@ class StrataILToCudaILLowerer:
         if op == "for.range":
             start = self.value_code(stmt.loop_start) if stmt.loop_start else "0"
             stop = self.value_code(stmt.loop_stop) if stmt.loop_stop else "0"
+            self._begin_loop_hoists(stmt.loop_body)
             self._emit_for_begin(stmt.loop_var or "i", start, stop)
             self.indent += 1
+            self._inline_loops += 1
             for inner in stmt.loop_body:
                 self._lower_stmt(inner)
+            self._inline_loops -= 1
             self.indent -= 1
             self._emit_for_end()
+            self._end_loop_hoists()
             return
         if op == "ret":
             self._emit_return()
@@ -700,11 +898,79 @@ class StrataILToCudaILLowerer:
         self._emit_line("cmd_dst_arch[struct_slot] = -1;")
         self._emit_structural_close()
 
+    def _require_direct_spawn_helpers(self) -> None:
+        self.helpers["direct_alloc_entity"] = "\n".join(
+            [
+                "__device__ inline int strata_direct_alloc_entity(int* free_entity_ids, int* free_entity_count) {",
+                "    int old = atomicSub(free_entity_count, 1);",
+                "    if (old <= 0) {",
+                "        atomicAdd(free_entity_count, 1);",
+                "        return -1;",
+                "    }",
+                "    return free_entity_ids[old - 1];",
+                "}",
+            ]
+        )
+        self.helpers["direct_release_entity"] = "\n".join(
+            [
+                "__device__ inline void strata_direct_release_entity(unsigned char* entity_alive, int* entity_archetype, int* entity_row, int* free_entity_ids, int* free_entity_count, int eid) {",
+                "    entity_alive[eid] = 0;",
+                "    entity_archetype[eid] = -1;",
+                "    entity_row[eid] = -1;",
+                "    int slot = atomicAdd(free_entity_count, 1);",
+                "    free_entity_ids[slot] = eid;",
+                "}",
+            ]
+        )
+
+    def _lower_direct_spawn(self, dst_arch, payload: dict) -> None:
+        arch_id = int(dst_arch.id)
+        if arch_id not in self.direct_spawn_arch_ids:
+            self.direct_spawn_arch_ids.append(arch_id)
+        self._require_direct_spawn_helpers()
+        prefix = f"direct_arch_{arch_id}"
+        self._emit_line("{")
+        self.indent += 1
+        self._emit_line("int eid = strata_direct_alloc_entity(direct_free_entity_ids, direct_free_entity_count);")
+        self._emit_if_begin("eid >= 0")
+        self.indent += 1
+        self._emit_line(f"int row = atomicAdd({prefix}_live_count, 1);")
+        self._emit_if_begin(f"row < {prefix}_capacity")
+        self.indent += 1
+        self._emit_line(f"{prefix}_entity_ids[row] = eid;")
+        for comp_type in dst_arch.component_types:
+            schema = self.world.component_schemas[comp_type]
+            for field_name, _ftype in schema.fields:
+                key = f"{comp_type.__name__}.{field_name}"
+                if key not in payload:
+                    raise ValueError(f"Direct spawn is missing field {key}")
+                col = f"{prefix}_{key.replace('.', '_')}"
+                self._emit_line(f"{col}[row] = {self.value_code(payload[key])};")
+        self._emit_line("direct_entity_alive[eid] = 1;")
+        self._emit_line(f"direct_entity_archetype[eid] = {arch_id};")
+        self._emit_line("direct_entity_row[eid] = row;")
+        self.indent -= 1
+        self._emit_else_begin()
+        self.indent += 1
+        self._emit_line(f"atomicSub({prefix}_live_count, 1);")
+        self._emit_line(
+            "strata_direct_release_entity(direct_entity_alive, direct_entity_archetype, direct_entity_row, direct_free_entity_ids, direct_free_entity_count, eid);"
+        )
+        self.indent -= 1
+        self._emit_if_end()
+        self.indent -= 1
+        self._emit_if_end()
+        self.indent -= 1
+        self._emit_line("}")
+
     def _lower_spawn(self, effect: dict) -> None:
         dst_arch = self._arch_by_id(effect["dst_archetype_id"])
         if dst_arch is None:
             raise ValueError(f"Unknown dst archetype id {effect['dst_archetype_id']}")
         payload = payload_from_effect(effect)
+        if getattr(self.world, "gpu_direct_spawn", False) and self.structural_mode == "atomic":
+            self._lower_direct_spawn(dst_arch, payload)
+            return
         self._emit_structural_open(kind_const="STRUCT_SPAWN_KIND")
         if self.structural_mode == "prefix_count":
             return
@@ -732,6 +998,16 @@ class StrataILToCudaILLowerer:
         indices = [self.value_code(value_from_record(v)) for v in effect.get("indices", [])]
         value = self.value_code(value_from_record(effect["value"]))
         target = self._buffer_index(spec, buffer, indices)
+        result = effect.get("result")
+        if result:
+            self._append(
+                CudaStmt(
+                    op=CudaOpKind.ATOMIC_ADD,
+                    indent=self.indent,
+                    text=f"int {result} = atomicAdd(&{target}, {value})",
+                )
+            )
+            return
         self._append(
             CudaStmt(op=CudaOpKind.ATOMIC_ADD, indent=self.indent, dest=target, src=value)
         )

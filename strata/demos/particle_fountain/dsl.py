@@ -144,6 +144,8 @@ class ParticleFountainConfig:
     paging_pin_host: bool = True
     paging_headroom_bytes: int = 8 * 1024 * 1024
     paging_chunk_rows: int = 262144
+    compaction_every_n_steps: int = 0
+    compaction_if_holes: bool = False
 
 
 @system(group="emit", domain=ENTITY_ROWS, query=exact(Emitter))
@@ -230,6 +232,8 @@ def _validate_config(config):
         raise ValueError("max_render_particles must be positive")
     if config.particle_max_capacity < 0:
         raise ValueError("particle_max_capacity must be non-negative")
+    if int(config.compaction_every_n_steps) < 0:
+        raise ValueError("compaction_every_n_steps must be non-negative")
     if config.storage_growth_factor < 1.0:
         raise ValueError("storage_growth_factor must be >= 1.0")
     if config.storage_grow_enabled and config.particle_max_capacity > 0:
@@ -333,8 +337,10 @@ def create_particle_fountain_executable(
             growth_factor=config.storage_growth_factor,
             max_capacity=particle_max,
         )
-    # Particle fountain uses fixed GPU tables unless storage_grow_enabled; compaction off on GPU path.
-    world.configure_compaction(every_n_steps=0)
+    world.configure_compaction(
+        every_n_steps=int(config.compaction_every_n_steps),
+        compact_if_holes=bool(config.compaction_if_holes),
+    )
     # Full eager SoA upload by default; benchmark ablations can opt into paging.
     if config.paging_enabled:
         world.configure_paging(
