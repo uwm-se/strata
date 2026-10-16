@@ -19,22 +19,19 @@ It aims at simulations with tens of thousands to hundreds of thousands of entiti
 ### StrataIR
 
 ```text
-Python @system function
+Strata Program
         |
         v
-SystemIR
-  - source AST
-  - query metadata
-  - component/resource/buffer params
-  - read/write sets
-        |
-        v
-Strata ECS IR
-  - high-level opcodes such as store, binop, atomic.add, emit.spawn
-        |
-        v
-Strata CUDA IR
-  - kernel-level CUDA representation
+StrataIR
+  - SystemIR
+    - source AST
+    - query metadata
+    - component/resource/buffer params
+    - read/write sets    
+  - Strata ECS IR
+    - high-level opcodes such as store, binop, atomic.add, emit.spawn
+  - Strata CUDA IR
+    - kernel-level CUDA representation
         |
         v
 CUDA source
@@ -72,39 +69,35 @@ pip install -r strata/requirements.txt
 
 ## Demos and Evaluation Scripts
 
-Demos in `strata/demos/`. Each primary demo has a DSL implementation, and a handwritten reference.
-
-| Demo | Description |
-| --- | --- |
-| `particle_fountain/` | Particle emitter workload that stresses GPU structural spawn/destroy. |
-| `tower_defense/` | Tower-defense style simulation with enemies, towers, bullets, targeting, and slot management. |
-| `traffic_ring/` | Nagel-Schreckenberg style ring-road traffic model. |
-| `reaction_diffusion/` | Dense grid reaction-diffusion solver using buffers and ecs indexing. |
-| `ant_colony/` | Ant movement and pheromone-field simulation using dense buffers and atomics. |
+Demos: Tower Defense and Combat Simulation 
 
 Example commands from the repository root:
 
+Tower Defense Profiling:
+
 ```bash
-python strata/demos/particle_fountain/benchmark.py --case baseline_headless --repeat 1 --profile-runtime --csv-dir results/strata/particle_fountain
-python strata/demos/particle_fountain/handwritten_benchmark.py --case baseline_headless --repeat 1 --profile-runtime --csv-dir results/handwritten/particle_fountain
-
-
 python strata/demos/tower_defense/benchmark.py --case baseline_headless --repeat 1 --profile-runtime --csv-dir results/strata/tower_defense
-python strata/demos/tower_defense/handwritten_benchmark.py --case baseline_headless --repeat 1 --profile-runtime --csv-dir results/handwritten/tower_defense
+```
 
+Tower Defense Without Profiling:
 
-python strata/demos/traffic_ring/benchmark.py --case baseline_headless --repeat 1 --profile-runtime --csv-dir results/strata/traffic_ring
-python strata/demos/traffic_ring/handwritten_benchmark.py --case baseline_headless --repeat 1 --profile-runtime --csv-dir results/handwritten/traffic_ring
+```bash
+python strata/demos/tower_defense/benchmark.py --case baseline_headless --repeat 1 --csv-dir results/strata/tower_defense
+```
 
+Combat Simulation Profiling:
 
-python strata/demos/ant_colony/benchmark.py --case baseline_headless --repeat 1 --profile-runtime --csv-dir results/strata/ant_colony/
-python strata/demos/ant_colony/handwritten_benchmark.py --case baseline_headless --repeat 1 --profile-runtime --csv-dir results/handwritten/ant_colony
+```bash
+python CombatSimulation/strata.py --profile-runtime --csv ./unit_skirmish/results/strata_profile_run_1.csv
+```
 
+Combat Simulation Without Profiling:
 
-python strata/demos/reaction_diffusion/benchmark.py --case baseline_headless --repeat 1 --profile-runtime --csv-dir results/strata/reaction_diffusion
-python strata/demos/reaction_diffusion/handwritten_benchmark.py --case baseline_headless --repeat 1 --profile-runtime --csv-dir results/handwritten/reaction_diffusion
+```bash
+python CombatSimulation/strata.py --csv unit_skirmish/results/strata_run_1.csv
 
 ```
+
 
 ## Repository Layout
 
@@ -119,6 +112,10 @@ python strata/demos/reaction_diffusion/handwritten_benchmark.py --case baseline_
 |   |-- core/                       # Column and compaction primitives
 |   |-- ir/                         # SystemIR, Strata IL, CUDA IL, planners, serializers
 |   |-- backends/                   # GPU backend abstraction and CuPy/cuda-python execution
-|   |-- demos/                      # Simulation demos, benchmarks, comparisons, evaluation scripts
+|   |-- demos/                      # Tower Defense implementation using Strata
+|-- runtime_behavior                # growth and paging implementation and analysis
+|-- CombatSimulation                # Combat simulation implementation using Strata and CUDA
+|-- cuda_demos                      # Tower Defense implementation using CUDA
+|-- Final Result                    # results from the execution used for analysis
 ```
 
