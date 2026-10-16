@@ -1,11 +1,13 @@
-# Strata: A Domain Specific Language for Archetype-Based GPU-Resident Simulation
+# StrataIR: An Intermediate Representation for GPU-Resident, Archetype-Based Entity Component System Simulation
 
-Strata is a DSL for GPU-resident, archetype-based ECS simulation. Simulation authors declare @component, @resource, and @system definitions.  It lowers systems through StrataIR to CUDA and runs them on a GPU-resident runtime with deferred structural mutation, table growth, paging, and compaction. It is aimed at large-scale workloads with tens of thousands to hundreds of thousands of entities.
+StrataIR is an intermidiate representation for GPU-accelerated Archetype-based Entity Component System (ECS) for large-scale simulations. It lets simulation authors write a constrained Python DSL with decorators such as `@component`, `@resource`, and `@system`, then lowers those systems into CUDA kernels.
+
+It aims at simulations with tens of thousands to hundreds of thousands of entities, where data should stay resident on the GPU across steps and where ECS-style structural changes, table growth, paging, and compaction are part of the runtime model.
 
 ## Highlights
 
 - Python-native ECS DSL using dataclass-like components and resources.
-- It lowers Python systems to ECS semantics, CUDA IR, and CUDA source.
+- AST-based compiler pipeline from Python systems to ECS semantics, CUDA IR, and CUDA source.
 - Archetype tables for GPU-friendly memory access.
 - Staged execution schedule.
 - Dense buffers for non-ECS data such as grids, occupancy arrays, counters, and traces.
@@ -65,7 +67,7 @@ CUDA source
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -r strata/requirements.txt
 ```
 
 ## Demos and Evaluation Scripts
@@ -104,4 +106,19 @@ python strata/demos/reaction_diffusion/handwritten_benchmark.py --case baseline_
 
 ```
 
+## Repository Layout
+
+```text
+.
+|-- strata/
+|   |-- __init__.py                 # Public API re-exports
+|   |-- sim.py                      # Simulation builder and compile entry point
+|   |-- requirements.txt            # Runtime/test dependencies
+|   |-- frontend/                   # User-facing DSL decorators, types, queries, intrinsics
+|   |-- ecs/                        # World, archetypes, components, entity index, paging config
+|   |-- core/                       # Column and compaction primitives
+|   |-- ir/                         # SystemIR, Strata IL, CUDA IL, planners, serializers
+|   |-- backends/                   # GPU backend abstraction and CuPy/cuda-python execution
+|   |-- demos/                      # Simulation demos, benchmarks, comparisons, evaluation scripts
+```
 
