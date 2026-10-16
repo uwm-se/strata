@@ -1,4 +1,4 @@
-# StrataIR: An Intermediate Representation for GPU-Resident, Archetype-Based Entity Component System Simulation
+# Strata: GPU Execution of Archetype-Based Entity Component Systems with Dynamic Storage
 
 StrataIR is an intermidiate representation for GPU-accelerated Archetype-based Entity Component System (ECS) for large-scale simulations. It lets simulation authors write a constrained Python DSL with decorators such as `@component`, `@resource`, and `@system`, then lowers those systems into CUDA kernels.
 
